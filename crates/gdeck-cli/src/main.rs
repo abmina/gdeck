@@ -14,7 +14,7 @@ const USAGE: &str = "usage: gdeck <command>
                  list lighting zones and effects
   light <device> <off|static|breathe|cycle|wave|rainbow> [rrggbb] [--hold SECONDS]
                  show an effect for a while (default 10 s), then give the
-                 lighting back to the device. rainbow = per-key/per-LED colours
+                 lighting back to the device. rainbow = per-key/per-LED colors
   raw <device> <feature-id> <function> [param bytes in hex]
                  send one request and print the reply bytes, e.g.
                  `gdeck raw g502 1004 1` (UnifiedBattery.getStatus)
@@ -200,7 +200,7 @@ fn light(args: &[String]) {
             hold = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or_else(|| fail("--hold", "expected seconds"));
             i += 2;
         } else {
-            color = lighting::parse_rgb(&args[i]).unwrap_or_else(|e| fail("colour", e));
+            color = lighting::parse_rgb(&args[i]).unwrap_or_else(|e| fail("color", e));
             i += 1;
         }
     }
@@ -288,7 +288,7 @@ fn apply(dev: &mut Device, what: &str, effect: &Effect, zones: &[lighting::Zone]
         return lighting::set_headset_effect(dev, &raw);
     }
     for z in zones {
-        lighting::set_zone_effect(dev, z, effect, false)?;
+        lighting::set_zone_effect(dev, z, effect)?;
     }
     if what == "rainbow" {
         let ids = lighting::per_key_ids(dev)?;

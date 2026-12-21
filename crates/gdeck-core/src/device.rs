@@ -74,7 +74,16 @@ impl Device {
     /// Call a function of a feature by feature ID.
     pub fn call(&mut self, feature_id: u16, function: u8, params: &[u8]) -> Result<Vec<u8>> {
         let index = self.feature(feature_id).ok_or(Error::FeatureNotSupported(feature_id))?.index;
-        self.channel.request(index, function, params)
+        let result = self.channel.request(index, function, params);
+        if trace_enabled() {
+            let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ");
+            let reply = match &result {
+                Ok(r) => hex(&r[..r.len().min(8)]),
+                Err(e) => format!("ERROR {e}"),
+            };
+            eprintln!("[{:7.2}] [trace] {} {feature_id:04x} fn{function} [{}] -> {reply}", uptime(), self.name, hex(params));
+        }
+        result
     }
 
     /// File descriptor to wait on for this device's reports.
@@ -92,6 +101,9 @@ impl Device {
             Notification::Connection(online) => Event::Connection(online),
             Notification::Feature { feature_index, function, data } => {
                 let feature_id = self.features.iter().find(|f| f.index == feature_index).map_or(0xFFFF, |f| f.id);
+                if trace_enabled() {
+                    eprintln!("[{:7.2}] [trace] {} event {feature_id:04x} fn{function} {:02x?}", uptime(), self.name, &data[..data.len().min(8)]);
+                }
                 Event::Feature { feature_id, function, data }
             }
         }))
@@ -134,7 +146,7 @@ pub fn open_hidpp(info: &HidrawInfo) -> Result<Device> {
     let mut attempt = 0;
     let r = loop {
         match ch.request(0, 1, &[0, 0, 0x5A]) {
-            Err(Error::Timeout | Error::Receiver { .. }) if attempt < 2 => attempt += 1,
+            Err(Error::Timeout | Error::Receiver { .. }) if attempt < 1 => attempt += 1,
             other => break other?,
         }
     };
@@ -239,4 +251,16 @@ fn read_device_name(dev: &mut Device) -> Result<String> {
     name.truncate(len);
     let s = String::from_utf8_lossy(&name).trim_end_matches('\0').trim().to_string();
     if s.is_empty() { Err(Error::BadReply("empty name")) } else { Ok(s) }
+}
+
+/// `GDECK_TRACE=1` prints every feature call, its reply, and every event to stderr.
+fn trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GDECK_TRACE").is_some())
+}
+
+/// Seconds since the first trace line, for timestamps in debug output.
+pub fn uptime() -> f32 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32()
 }

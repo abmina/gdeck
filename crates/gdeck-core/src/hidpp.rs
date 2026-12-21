@@ -16,7 +16,9 @@ use std::time::Duration;
 const SHORT: u8 = 0x10;
 const LONG: u8 = 0x11;
 const VERY_LONG: u8 = 0x12;
-const TIMEOUT: Duration = Duration::from_millis(1000);
+// A wireless device that has been quiet for a moment answers its first request
+// late (G915 X: ~1.2 s measured), so this must be well above one second.
+const TIMEOUT: Duration = Duration::from_millis(2500);
 
 pub struct HidppChannel {
     dev: Hidraw,

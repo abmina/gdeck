@@ -1,10 +1,10 @@
-//! Lighting: zone effects, per-key colours, headset effects.
+//! Lighting: zone effects, per-key colors, headset effects.
 //!
 //! Wire formats follow Solaar 1.1.20 (GPL-2.0-or-later): settings_templates.py
 //! (RGBControl, RGBEffectSetting, PerKeyLighting, HeadsetOnboardEffect),
 //! hidpp20.py (LEDEffects, RGBEffectsInfo), rgb_power.py, headset_rgb.py.
 //!
-//! Important behaviour:
+//! Important behavior:
 //! - Live lighting needs *software control*: `claim()` takes the LEDs from the
 //!   firmware, `release()` hands them back. While claimed, the firmware no
 //!   longer dims/sleeps the LEDs by itself; the caller must handle idle.
@@ -25,9 +25,9 @@ pub type Rgb = [u8; 3];
 
 pub fn parse_rgb(s: &str) -> Result<Rgb> {
     let s = s.trim_start_matches('#');
-    let v = u32::from_str_radix(s, 16).map_err(|_| Error::BadReply("colour must be rrggbb hex"))?;
+    let v = u32::from_str_radix(s, 16).map_err(|_| Error::BadReply("color must be rrggbb hex"))?;
     if s.len() != 6 {
-        return Err(Error::BadReply("colour must be rrggbb hex"));
+        return Err(Error::BadReply("color must be rrggbb hex"));
     }
     Ok([(v >> 16) as u8, (v >> 8) as u8, v as u8])
 }
@@ -141,6 +141,14 @@ pub fn zones(dev: &mut Device) -> Result<Vec<Zone>> {
 /// Take the LEDs from the firmware (mouse/keyboard: 0x8071, headset: 0x0620).
 pub fn claim(dev: &mut Device) -> Result<()> {
     if dev.feature(RGB_EFFECTS).is_some() {
+        // If a previous crashed process left software control active, release
+        // it and let the firmware settle back to onboard mode first.
+        if let Ok(r) = dev.call(RGB_EFFECTS, 5, &[0x00]) {
+            if r.get(1).copied().unwrap_or(0) != 0 {
+                let _ = release(dev);
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            }
+        }
         // Stop the firmware's profile-driven lighting / power handling first.
         if dev.feature(PROFILE_MANAGEMENT).is_some() {
             dev.call(PROFILE_MANAGEMENT, 6, &[0x05])?;
@@ -149,6 +157,11 @@ pub fn claim(dev: &mut Device) -> Result<()> {
         }
         // SetSWControl: [set, mode 3 = host, flags 0x04 = firmware still reports idle]
         dev.call(RGB_EFFECTS, 5, &[0x01, 0x03, 0x04])?;
+        // Ensure RGB power mode is Active (1). If the device had been untouched
+        // past its onboard idle timeout (e.g. clicking Apply with the mouse while
+        // the keyboard is idle), RgbPowerMode is 2 (idle) and firmware animations
+        // such as Breathe/Cycle/Wave will not run until set back to 1 after fn 5.
+        let _ = dev.call(RGB_EFFECTS, 8, &[0x01, 0x01, 0x00]);
         return Ok(());
     }
     if dev.feature(HEADSET_RGB_HOSTMODE).is_some() {
@@ -233,13 +246,16 @@ fn encode_zone_effect(zone: &Zone, effect: &Effect) -> Result<(u8, [u8; 10])> {
     Ok((info.index, p))
 }
 
-/// Set an effect on one zone. Needs `claim()` first. `persist` also stores it
-/// in the device's memory (left off for live changes).
-pub fn set_zone_effect(dev: &mut Device, zone: &Zone, effect: &Effect, persist: bool) -> Result<()> {
+/// Set an effect on one zone. Needs `claim()` first.
+///
+/// The last byte is always 1, as Solaar sends it for every live change and
+/// every dim step. With 0 the device keeps showing its per-key layer once
+/// per-key colors have been painted, so animations never appear.
+pub fn set_zone_effect(dev: &mut Device, zone: &Zone, effect: &Effect) -> Result<()> {
     let (index, params) = encode_zone_effect(zone, effect)?;
     let mut msg = vec![zone.index, index];
     msg.extend_from_slice(&params);
-    msg.push(persist as u8);
+    msg.push(0x01);
     dev.call(RGB_EFFECTS, 1, &msg)?;
     Ok(())
 }
@@ -260,7 +276,7 @@ pub fn per_key_ids(dev: &mut Device) -> Result<Vec<u8>> {
 
 /// Paint individual LEDs, then commit the frame. Needs `claim()` and a Static zone effect.
 pub fn set_per_key(dev: &mut Device, colors: &[(u8, Rgb)]) -> Result<()> {
-    // Group LEDs by colour: one "many keys, one colour" call per 13 LEDs.
+    // Group LEDs by color: one "many keys, one color" call per 13 LEDs.
     let mut groups: Vec<(Rgb, Vec<u8>)> = Vec::new();
     for &(id, c) in colors {
         match groups.iter_mut().find(|(gc, _)| *gc == c) {
@@ -293,7 +309,7 @@ pub fn set_per_key(dev: &mut Device, colors: &[(u8, Rgb)]) -> Result<()> {
 }
 
 /// Mice with firmware effect cards (G502 X PLUS) need their effect engine
-/// stopped before per-key colours show. Call once after `claim()`.
+/// stopped before per-key colors show. Call once after `claim()`.
 pub fn prepare_mouse_per_key(dev: &mut Device, zone0_effect_count: u8) -> Result<()> {
     let mut msg = vec![0xFF, zone0_effect_count];
     msg.extend_from_slice(&[0u8; 10]);
@@ -331,10 +347,10 @@ impl HeadsetEffectRaw {
         let hex = |c: &[u8]| format!("{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
         match u16::from_be_bytes([b[0], b[1]]) {
             0 => format!("static #{}", hex(&p[0..3])),
-            1 => format!("colour cycle, intensity {}%, period {} ms", p[0], u16::from_be_bytes([p[1], p[2]])),
-            2 => format!("colour wave, intensity {}%, period {} ms, direction {}", p[0], u16::from_be_bytes([p[1], p[2]]), p[4]),
+            1 => format!("color cycle, intensity {}%, period {} ms", p[0], u16::from_be_bytes([p[1], p[2]])),
+            2 => format!("color wave, intensity {}%, period {} ms, direction {}", p[0], u16::from_be_bytes([p[1], p[2]]), p[4]),
             3 => format!("breathing #{}, intensity {}%, period {} ms", hex(&p[0..3]), p[3], u16::from_be_bytes([p[4], p[5]])),
-            4 => format!("dual colour #{} + #{}, intensity {}%", hex(&p[0..3]), hex(&p[3..6]), p[6]),
+            4 => format!("dual color #{} + #{}, intensity {}%", hex(&p[0..3]), hex(&p[3..6]), p[6]),
             5 => "custom".to_string(),
             id => format!("effect {id}"),
         }
@@ -391,4 +407,96 @@ pub fn set_headset_effect(dev: &mut Device, effect: &HeadsetEffectRaw) -> Result
     msg.extend_from_slice(&effect.0);
     dev.call(HEADSET_RGB_ONBOARD_EFFECTS, 3, &msg)?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Idle handling while the host owns the LEDs (RGB_EFFECTS 0x8071).
+// Follows Solaar 1.1.20 rgb_power.py. While claimed, the firmware still
+// reports user activity (fn1 event) but no longer dims or sleeps by itself.
+// ---------------------------------------------------------------------------
+
+/// Firmware idle and sleep timeouts in seconds (0 = disabled).
+pub fn power_timers(dev: &mut Device) -> Result<(u16, u16)> {
+    let r = dev.call(RGB_EFFECTS, 7, &[0x00])?;
+    let b = r.get(3..7).ok_or(Error::BadReply("power timers"))?;
+    Ok((u16::from_be_bytes([b[0], b[1]]), u16::from_be_bytes([b[2], b[3]])))
+}
+
+/// Re-push idle and sleep timeouts to the firmware so its idle countdown
+/// restarts from zero (matches Solaar's `_write_firmware_idle_timeout`).
+pub fn reset_power_timers(dev: &mut Device, (idle_s, sleep_s): (u16, u16)) -> Result<()> {
+    if idle_s == 0 && sleep_s == 0 {
+        return Ok(());
+    }
+    let [ih, il] = idle_s.to_be_bytes();
+    let [sh, sl] = sleep_s.to_be_bytes();
+    dev.call(RGB_EFFECTS, 7, &[0x01, 0x00, 0x00, ih, il, sh, sl])?;
+    Ok(())
+}
+
+/// `Some(true)` for "user is active again", `Some(false)` for "user went idle".
+pub fn activity_from_event(ev: &crate::Event) -> Option<bool> {
+    match ev {
+        crate::Event::Feature { feature_id: RGB_EFFECTS, function: 1, data } => Some(data.first().copied()? != 0),
+        _ => None,
+    }
+}
+
+/// After an idle event: let the firmware watch for activity while we dim.
+pub fn enter_idle(dev: &mut Device) -> Result<()> {
+    dev.call(RGB_EFFECTS, 5, &[0x01, 0x03, 0x02])?;
+    Ok(())
+}
+
+/// Power the LEDs down (the firmware fades them out).
+pub fn sleep_leds(dev: &mut Device) -> Result<()> {
+    dev.call(RGB_EFFECTS, 8, &[0x01, 0x03, 0x00])?;
+    Ok(())
+}
+
+/// Back to full control after idle or sleep. The caller re-sends its lighting.
+pub fn wake(dev: &mut Device, was_asleep: bool) -> Result<()> {
+    if was_asleep {
+        // The first command after sleep is sometimes lost.
+        let mut tries = 0;
+        loop {
+            match dev.call(RGB_EFFECTS, 5, &[0x01, 0x03, 0x04]) {
+                Ok(_) => break,
+                Err(e) if tries == 2 => return Err(e),
+                Err(_) => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+    } else {
+        dev.call(RGB_EFFECTS, 5, &[0x01, 0x03, 0x04])?;
+    }
+    // SetRgbPowerMode(1 = Active) must follow SetSWControl so RgbPowerMode
+    // returns to 1 even when woken from software rather than a keypress.
+    let _ = dev.call(RGB_EFFECTS, 8, &[0x01, 0x01, 0x00]);
+    Ok(())
+}
+
+/// Scale a color to `pct` percent brightness.
+pub fn dim(c: Rgb, pct: u8) -> Rgb {
+    c.map(|v| (v as u16 * pct as u16 / 100) as u8)
+}
+
+impl Effect {
+    /// The same effect at `pct` percent brightness.
+    pub fn dimmed(&self, pct: u8) -> Effect {
+        let scale = |i: u8| (i as u16 * pct as u16 / 100) as u8;
+        match *self {
+            Effect::Off => Effect::Off,
+            Effect::Static(c) => Effect::Static(dim(c, pct)),
+            Effect::Breathe { color, period_ms, intensity } => {
+                Effect::Breathe { color: dim(color, pct), period_ms, intensity }
+            }
+            Effect::Cycle { period_ms, intensity } => Effect::Cycle { period_ms, intensity: scale(intensity) },
+            Effect::Wave { period_ms, intensity, direction } => {
+                Effect::Wave { period_ms, intensity: scale(intensity), direction }
+            }
+        }
+    }
 }

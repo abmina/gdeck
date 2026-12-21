@@ -1,3 +1,5 @@
+mod painter;
+mod theme;
 mod worker;
 
 use adw::prelude::*;
@@ -31,12 +33,18 @@ struct Ui {
     /// True while the UI updates widgets itself, so their change handlers don't write.
     updating: Cell<bool>,
     /// Sidebar row per device, so battery changes update in place.
-    rows: RefCell<Vec<(std::path::PathBuf, adw::ActionRow, gtk::DrawingArea)>>,
+    rows: RefCell<Vec<(std::path::PathBuf, adw::ActionRow, gtk::DrawingArea, gtk::LevelBar)>>,
     /// Controls of the device page on screen, by setting key, so device-side
     /// changes (DPI buttons, ...) can update them in place.
     page_controls: RefCell<Vec<(String, Control)>>,
     /// Battery row of the device page on screen.
     page_battery: RefCell<Option<(std::path::PathBuf, gtk::Label, gtk::DrawingArea)>>,
+}
+
+static QUIT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_quit_signal(_: libc::c_int) {
+    QUIT_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn main() -> glib::ExitCode {
@@ -49,6 +57,7 @@ fn main() -> glib::ExitCode {
             win.present();
             return;
         }
+        theme::apply();
         let (ev_tx, ev_rx) = async_channel::unbounded();
         let (cmd, handle) = worker::spawn(ev_tx);
         *w.borrow_mut() = Some((cmd.clone(), handle));
@@ -62,6 +71,19 @@ fn main() -> glib::ExitCode {
             let _ = handle.join();
         }
     });
+    // Quit cleanly on Ctrl+C or `kill`, so lighting is handed back to the devices.
+    unsafe {
+        libc::signal(libc::SIGINT, on_quit_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_quit_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
+    }
+    let a = app.clone();
+    glib::timeout_add_local(Duration::from_millis(250), move || {
+        if QUIT_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+            a.quit();
+            return glib::ControlFlow::Break;
+        }
+        glib::ControlFlow::Continue
+    });
     app.run()
 }
 
@@ -73,6 +95,14 @@ fn build_window(app: &adw::Application, cmd: mpsc::Sender<Cmd>, events: async_ch
     refresh.set_tooltip_text(Some("Look for devices again"));
     let sidebar_header = adw::HeaderBar::new();
     sidebar_header.pack_start(&refresh);
+    let brand = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let mark = gtk::Label::new(Some("GDECK"));
+    mark.add_css_class("gd-brand");
+    let sub = gtk::Label::new(Some("DEVICE CONTROL"));
+    sub.add_css_class("gd-brand-sub");
+    brand.append(&mark);
+    brand.append(&sub);
+    sidebar_header.set_title_widget(Some(&brand));
     let sidebar_view = adw::ToolbarView::new();
     sidebar_view.add_top_bar(&sidebar_header);
     sidebar_view.set_content(Some(&gtk::ScrolledWindow::builder().child(&sidebar).vexpand(true).build()));
@@ -83,6 +113,8 @@ fn build_window(app: &adw::Application, cmd: mpsc::Sender<Cmd>, events: async_ch
     let content_page = adw::NavigationPage::new(&content, "gdeck");
 
     let split = adw::NavigationSplitView::new();
+    split.set_min_sidebar_width(300.0);
+    split.set_max_sidebar_width(340.0);
     split.set_sidebar(Some(&adw::NavigationPage::new(&sidebar_view, "Devices")));
     split.set_content(Some(&content_page));
 
@@ -175,9 +207,11 @@ fn handle_event(ui: &Rc<Ui>, ev: Event) {
             if let Some(d) = ui.devices.borrow_mut().iter_mut().find(|d| d.node == node) {
                 d.battery = Some(Ok(battery.clone()));
             }
-            if let Some((_, row, bolt)) = ui.rows.borrow().iter().find(|(n, ..)| *n == node) {
+            if let Some((_, row, bolt, bar)) = ui.rows.borrow().iter().find(|(n, ..)| *n == node) {
                 row.set_subtitle(&format!("Battery {}", battery.text()));
                 bolt.set_visible(battery.plugged);
+                bar.set_value(battery.percent as f64);
+                bar.set_visible(true);
             }
             if let Some((n, label, bolt)) = ui.page_battery.borrow().as_ref() {
                 if *n == node {
@@ -211,18 +245,25 @@ fn rebuild_sidebar(ui: &Rc<Ui>) {
     let mut rows = ui.rows.borrow_mut();
     rows.clear();
     for d in devices.iter() {
-        let (subtitle, plugged) = match (&d.error, &d.battery) {
-            (Some(_), _) => ("Asleep or offline".to_string(), false),
-            (None, Some(Ok(b))) => (format!("Battery {}", b.text()), b.plugged),
-            (None, Some(Err(_))) => ("Battery unknown".to_string(), false),
-            (None, None) => (String::new(), false),
+        let (subtitle, plugged, percent) = match (&d.error, &d.battery) {
+            (Some(_), _) => ("Asleep or offline".to_string(), false, None),
+            (None, Some(Ok(b))) => (format!("Battery {}", b.text()), b.plugged, Some(b.percent)),
+            (None, Some(Err(_))) => ("Battery unknown".to_string(), false, None),
+            (None, None) => (String::new(), false, None),
         };
         let row = adw::ActionRow::builder().title(&d.name).subtitle(&subtitle).use_markup(false).build();
-        row.add_prefix(&gtk::Image::from_icon_name(icon_for(d.kind)));
+        let icon = gtk::Image::from_icon_name(icon_for(d.kind));
+        icon.set_pixel_size(24);
+        row.add_prefix(&icon);
         let bolt = charging_bolt(plugged);
-        row.add_suffix(&bolt);
+        let bar = battery_bar(percent);
+        let suffix = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        suffix.set_valign(gtk::Align::Center);
+        suffix.append(&bolt);
+        suffix.append(&bar);
+        row.add_suffix(&suffix);
         ui.sidebar.append(&row);
-        rows.push((d.node.clone(), row, bolt));
+        rows.push((d.node.clone(), row, bolt, bar));
     }
     drop(rows);
     let sel = ui.selected.get().min(devices.len() - 1);
@@ -279,9 +320,7 @@ fn show_device(ui: &Rc<Ui>) {
 
     ui.updating.set(true);
     ui.page_controls.borrow_mut().clear();
-    let page = adw::PreferencesPage::new();
-
-    let settings = adw::PreferencesGroup::builder().title("Settings").build();
+    let settings = adw::PreferencesGroup::builder().title("Settings").valign(gtk::Align::Start).build();
     *ui.page_battery.borrow_mut() = None;
     match &dev.battery {
         Some(Ok(b)) => {
@@ -300,14 +339,54 @@ fn show_device(ui: &Rc<Ui>) {
     for s in &dev.settings {
         settings.add(&setting_row(ui, dev, s));
     }
-    page.add(&settings);
-
+    // Settings and Lighting stack on narrow windows and sit side by side on wide
+    // ones; the per-key painter always spans the full width below them.
+    let columns = gtk::Box::new(gtk::Orientation::Vertical, 24);
+    columns.append(&settings);
     if dev.has_lighting {
-        page.add(&lighting_group(ui, dev));
+        let lighting = lighting_group(ui, dev);
+        lighting.set_valign(gtk::Align::Start);
+        columns.append(&lighting);
+    }
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 24);
+    body.set_margin_top(24);
+    body.set_margin_bottom(24);
+    body.set_margin_start(12);
+    body.set_margin_end(12);
+    body.append(&columns);
+    if !dev.led_ids.is_empty() {
+        body.append(&painter::group(ui.cmd.clone(), dev));
+    }
+    let clamp = adw::Clamp::builder().maximum_size(1500).tightening_threshold(1100).child(&body).build();
+    let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&clamp).build();
+    let page = adw::BreakpointBin::new();
+    page.set_size_request(360, 200);
+    page.set_child(Some(&scroll));
+    if let Ok(cond) = adw::BreakpointCondition::parse("min-width: 1000sp") {
+        let wide = adw::Breakpoint::new(cond);
+        wide.add_setter(&columns, "orientation", Some(&gtk::Orientation::Horizontal.to_value()));
+        wide.add_setter(&columns, "homogeneous", Some(&true.to_value()));
+        page.add_breakpoint(wide);
     }
 
     ui.content.set_content(Some(&page));
     ui.updating.set(false);
+}
+
+/// Thin glowing battery bar for the device list.
+fn battery_bar(percent: Option<u8>) -> gtk::LevelBar {
+    let bar = gtk::LevelBar::for_interval(0.0, 100.0);
+    bar.add_css_class("gd-battery");
+    bar.set_valign(gtk::Align::Center);
+    // Only two bands: red below 20 %, gradient above.
+    bar.remove_offset_value(Some(gtk::LEVEL_BAR_OFFSET_HIGH));
+    bar.remove_offset_value(Some(gtk::LEVEL_BAR_OFFSET_FULL));
+    bar.add_offset_value(gtk::LEVEL_BAR_OFFSET_LOW, 20.0);
+    match percent {
+        Some(p) => bar.set_value(p as f64),
+        None => bar.set_visible(false),
+    }
+    bar
 }
 
 /// A small green lightning bolt, shown while a device is on external power.
@@ -418,23 +497,24 @@ fn lighting_group(ui: &Rc<Ui>, dev: &DeviceView) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder()
         .title("Lighting")
         .description(
-            "While gdeck controls the lighting, the device won't dim it when idle. \
-             It is handed back to the device when you close gdeck.",
+            "While gdeck controls the lighting, it dims the lights when the device is idle \
+             and turns them off later, as the device would. Lighting is handed back to the \
+             device when you close gdeck.",
         )
         .build();
 
-    const EFFECTS: [&str; 5] = ["Static", "Breathe", "Colour cycle", "Wave", "Off"];
+    const EFFECTS: [&str; 5] = ["Static", "Breathe", "Color cycle", "Wave", "Off"];
     let effect = adw::ComboRow::builder().title("Effect").model(&gtk::StringList::new(&EFFECTS)).build();
 
     let dialog = gtk::ColorDialog::builder().with_alpha(false).build();
     let color = gtk::ColorDialogButton::new(Some(dialog));
     color.set_rgba(&gdk::RGBA::new(0.0, 0.72, 1.0, 1.0));
     color.set_valign(gtk::Align::Center);
-    let color_row = adw::ActionRow::builder().title("Colour").build();
+    let color_row = adw::ActionRow::builder().title("Color").build();
     color_row.add_suffix(&color);
     color_row.set_activatable_widget(Some(&color));
 
-    // Colour only matters for Static and Breathe.
+    // Color only matters for Static and Breathe.
     let cr = color_row.clone();
     effect.connect_selected_notify(move |e| cr.set_sensitive(e.selected() <= 1));
 
