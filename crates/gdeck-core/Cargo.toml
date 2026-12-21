@@ -1,0 +1,9 @@
+[package]
+name = "gdeck-core"
+description = "Device protocol library for Logitech G peripherals (HID++ 2.0 and Centurion)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
