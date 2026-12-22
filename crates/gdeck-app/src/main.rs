@@ -1,11 +1,12 @@
+mod animations;
+mod lighting_panel;
 mod painter;
 mod theme;
 mod worker;
 
 use adw::prelude::*;
-use gdeck_core::lighting::Effect;
 use gdeck_core::settings::Value;
-use gtk::{gdk, glib};
+use gtk::glib;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -178,6 +179,7 @@ fn toast(ui: &Ui, text: &str) {
 fn handle_event(ui: &Rc<Ui>, ev: Event) {
     match ev {
         Event::Devices(list) => {
+            lighting_panel::reset_host();
             *ui.devices.borrow_mut() = list;
             rebuild_sidebar(ui);
         }
@@ -220,6 +222,7 @@ fn handle_event(ui: &Rc<Ui>, ev: Event) {
                 }
             }
         }
+        Event::LightControl { node, host } => lighting_panel::set_host(&node, host),
         Event::Lighting { node, result } => {
             let name = ui.devices.borrow().iter().find(|d| d.node == node).map(|d| d.name.clone()).unwrap_or_default();
             match result {
@@ -259,6 +262,11 @@ fn rebuild_sidebar(ui: &Rc<Ui>) {
         let bar = battery_bar(percent);
         let suffix = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         suffix.set_valign(gtk::Align::Center);
+        if d.error.is_none() {
+            if let Some(icon) = link_icon(d.link) {
+                suffix.append(&icon);
+            }
+        }
         suffix.append(&bolt);
         suffix.append(&bar);
         row.add_suffix(&suffix);
@@ -271,6 +279,14 @@ fn rebuild_sidebar(ui: &Rc<Ui>) {
     ui.sidebar.select_row(ui.sidebar.row_at_index(sel as i32).as_ref());
     ui.selected.set(sel);
     show_device(ui);
+}
+
+fn link_text(link: gdeck_core::Link) -> Option<&'static str> {
+    match link {
+        gdeck_core::Link::Cable => Some("USB cable"),
+        gdeck_core::Link::Receiver => Some("LIGHTSPEED receiver"),
+        gdeck_core::Link::Other => None,
+    }
 }
 
 fn icon_for(kind: Kind) -> &'static str {
@@ -311,10 +327,12 @@ fn show_device(ui: &Rc<Ui>) {
     ui.content_page.set_title(&dev.name);
 
     if let Some(err) = &dev.error {
-        ui.content.set_content(Some(&placeholder(
+        let page = placeholder(
             &format!("{} isn't answering", dev.name),
             &format!("It is probably asleep. Wake it up (press a key, move it), then press refresh.\n\n({err})"),
-        )));
+        );
+        page.set_icon_name(Some(icon_for(dev.kind)));
+        ui.content.set_content(Some(&page));
         return;
     }
 
@@ -322,6 +340,9 @@ fn show_device(ui: &Rc<Ui>) {
     ui.page_controls.borrow_mut().clear();
     let settings = adw::PreferencesGroup::builder().title("Settings").valign(gtk::Align::Start).build();
     *ui.page_battery.borrow_mut() = None;
+    if let Some(text) = link_text(dev.link) {
+        settings.add(&info_row("Connection", text));
+    }
     match &dev.battery {
         Some(Ok(b)) => {
             let row = adw::ActionRow::builder().title("Battery").build();
@@ -336,26 +357,37 @@ fn show_device(ui: &Rc<Ui>) {
         Some(Err(e)) => settings.add(&info_row("Battery", &format!("unavailable ({e})"))),
         None => {}
     }
-    for s in &dev.settings {
-        settings.add(&setting_row(ui, dev, s));
-    }
-    // Settings and Lighting stack on narrow windows and sit side by side on wide
-    // ones; the per-key painter always spans the full width below them.
-    let columns = gtk::Box::new(gtk::Orientation::Vertical, 24);
-    columns.append(&settings);
+    // Device control: who runs the device (onboard memory or gdeck) and key remapping.
+    let control = adw::PreferencesGroup::builder().title("Device control").valign(gtk::Align::Start).build();
+    let mut lighting = None;
     if dev.has_lighting {
-        let lighting = lighting_group(ui, dev);
-        lighting.set_valign(gtk::Align::Start);
-        columns.append(&lighting);
+        let (group, onboard) = lighting_panel::group(ui.cmd.clone(), dev);
+        group.set_valign(gtk::Align::Start);
+        control.add(&onboard);
+        lighting = Some(group);
     }
+    for s in &dev.settings {
+        if s.key == "custom-assignment" {
+            control.add(&setting_row(ui, dev, s));
+        } else {
+            settings.add(&setting_row(ui, dev, s));
+        }
+    }
+    // Device control and Settings stack on narrow windows and sit side by side
+    // on wide ones; Lighting spans the full width below them.
+    let columns = gtk::Box::new(gtk::Orientation::Vertical, 24);
+    if dev.has_lighting || dev.settings.iter().any(|s| s.key == "custom-assignment") {
+        columns.append(&control);
+    }
+    columns.append(&settings);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 24);
     body.set_margin_top(24);
     body.set_margin_bottom(24);
     body.set_margin_start(12);
     body.set_margin_end(12);
     body.append(&columns);
-    if !dev.led_ids.is_empty() {
-        body.append(&painter::group(ui.cmd.clone(), dev));
+    if let Some(presets) = lighting {
+        body.append(&lighting_section(ui, dev, presets));
     }
     let clamp = adw::Clamp::builder().maximum_size(1500).tightening_threshold(1100).child(&body).build();
     let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&clamp).build();
@@ -371,6 +403,43 @@ fn show_device(ui: &Rc<Ui>) {
 
     ui.content.set_content(Some(&page));
     ui.updating.set(false);
+}
+
+thread_local! {
+    /// Lighting tab last shown, kept across page switches.
+    static LIGHTING_TAB: RefCell<String> = RefCell::new("presets".into());
+}
+
+/// Lighting, in G Hub's three tabs when the device has per-key LEDs:
+/// Presets (effects), Freestyle (per-key painting), Animations.
+fn lighting_section(ui: &Rc<Ui>, dev: &DeviceView, presets: adw::PreferencesGroup) -> gtk::Widget {
+    let section = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    let title = gtk::Label::builder().label("Lighting").xalign(0.0).build();
+    title.add_css_class("gd-section");
+    title.set_margin_start(6);
+    section.append(&title);
+    if dev.led_ids.is_empty() {
+        section.append(&presets);
+        return section.upcast();
+    }
+
+    let stack = adw::ViewStack::new();
+    stack.set_vhomogeneous(false);
+    stack.add_titled(&presets, Some("presets"), "Presets");
+    stack.add_titled(&painter::group(ui.cmd.clone(), dev), Some("freestyle"), "Freestyle");
+    let animations = lighting_panel::animations_group(ui.cmd.clone(), dev);
+    stack.add_titled(&animations, Some("animations"), "Animations");
+    LIGHTING_TAB.with(|t| stack.set_visible_child_name(&t.borrow()));
+    stack.connect_visible_child_name_notify(|st| {
+        if let Some(name) = st.visible_child_name() {
+            LIGHTING_TAB.with(|t| *t.borrow_mut() = name.to_string());
+        }
+    });
+
+    let tabs = adw::InlineViewSwitcher::builder().stack(&stack).halign(gtk::Align::Start).build();
+    section.append(&tabs);
+    section.append(&stack);
+    section.upcast()
 }
 
 /// Thin glowing battery bar for the device list.
@@ -390,6 +459,80 @@ fn battery_bar(percent: Option<u8>) -> gtk::LevelBar {
 }
 
 /// A small green lightning bolt, shown while a device is on external power.
+/// How a device is connected, in the theme's cyan-to-magenta gradient (as the
+/// battery bars). The shape comes from the user's own picture in
+/// ~/.config/gdeck/icons/<lightspeed|usb>.png when there is one (kept out of
+/// the repository: gdeck ships no vendor logos); otherwise it is drawn here:
+/// signal arcs for wireless, a USB plug for a cable.
+fn link_icon(link: gdeck_core::Link) -> Option<gtk::Widget> {
+    let (tip, file) = match link {
+        gdeck_core::Link::Receiver => ("Wireless (LIGHTSPEED)", "lightspeed.png"),
+        gdeck_core::Link::Cable => ("USB cable", "usb.png"),
+        gdeck_core::Link::Other => return None,
+    };
+    let shape = icon_mask(&glib::user_config_dir().join("gdeck").join("icons").join(file));
+    let width = match &shape {
+        // Keep the picture's aspect at 16 px high.
+        Some(m) => (16.0 * m.width() as f64 / m.height().max(1) as f64).round() as i32,
+        None => 16,
+    };
+    let area = gtk::DrawingArea::builder().content_width(width).content_height(16).valign(gtk::Align::Center).build();
+    area.set_tooltip_text(Some(tip));
+    area.set_draw_func(move |_, cr, w, h| {
+        let (w, h) = (w as f64, h as f64);
+        let grad = gtk::cairo::LinearGradient::new(0.0, 0.0, w, h);
+        grad.add_color_stop_rgb(0.0, 0.0, 0.882, 1.0); // --gd-cyan
+        grad.add_color_stop_rgb(1.0, 1.0, 0.184, 0.824); // --gd-magenta
+        let _ = cr.set_source(&grad);
+        if let Some(mask) = &shape {
+            // The picture's alpha decides where the gradient shows.
+            let k = (w / mask.width() as f64).min(h / mask.height() as f64);
+            cr.translate((w - mask.width() as f64 * k) / 2.0, (h - mask.height() as f64 * k) / 2.0);
+            cr.scale(k, k);
+            let _ = cr.mask_surface(mask, 0.0, 0.0);
+            return;
+        }
+        // 16x16 grid, scaled to the allocated size.
+        cr.scale(w / 16.0, h / 16.0);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        cr.set_line_width(1.7);
+        if link == gdeck_core::Link::Cable {
+            // Plug: contacts, body, cord.
+            cr.rectangle(5.5, 1.0, 5.0, 4.0);
+            let _ = cr.stroke();
+            cr.rectangle(4.0, 5.0, 8.0, 5.5);
+            let _ = cr.fill();
+            cr.move_to(8.0, 10.5);
+            cr.line_to(8.0, 15.0);
+            let _ = cr.stroke();
+        } else {
+            use std::f64::consts::PI;
+            for r in [3.5, 7.0, 10.5] {
+                cr.new_sub_path();
+                cr.arc(8.0, 13.5, r, -PI * 0.78, -PI * 0.22);
+                let _ = cr.stroke();
+            }
+            cr.arc(8.0, 13.5, 1.3, 0.0, 2.0 * PI);
+            let _ = cr.fill();
+        }
+    });
+    Some(area.upcast())
+}
+
+/// A picture as a cairo surface, to use its alpha as a mask. None if missing.
+fn icon_mask(path: &std::path::Path) -> Option<gtk::cairo::ImageSurface> {
+    if !path.is_file() {
+        return None;
+    }
+    let tex = gtk::gdk::Texture::from_filename(path).ok()?;
+    let (w, h) = (tex.width(), tex.height());
+    let stride = w as usize * 4;
+    let mut data = vec![0u8; stride * h as usize];
+    // GDK downloads in cairo's ARGB32 layout.
+    tex.download(&mut data, stride);
+    gtk::cairo::ImageSurface::create_for_data(data, gtk::cairo::Format::ARgb32, w, h, stride as i32).ok()
+}
+
 fn charging_bolt(visible: bool) -> gtk::DrawingArea {
     let bolt = gtk::DrawingArea::builder().content_width(16).content_height(16).valign(gtk::Align::Center).build();
     bolt.set_tooltip_text(Some("Charging"));
@@ -493,56 +636,3 @@ fn debounce_write(ui: &Rc<Ui>, node: &std::path::Path, key: &str, value: String)
     pending.push((key.to_string(), id));
 }
 
-fn lighting_group(ui: &Rc<Ui>, dev: &DeviceView) -> adw::PreferencesGroup {
-    let group = adw::PreferencesGroup::builder()
-        .title("Lighting")
-        .description(
-            "While gdeck controls the lighting, it dims the lights when the device is idle \
-             and turns them off later, as the device would. Lighting is handed back to the \
-             device when you close gdeck.",
-        )
-        .build();
-
-    const EFFECTS: [&str; 5] = ["Static", "Breathe", "Color cycle", "Wave", "Off"];
-    let effect = adw::ComboRow::builder().title("Effect").model(&gtk::StringList::new(&EFFECTS)).build();
-
-    let dialog = gtk::ColorDialog::builder().with_alpha(false).build();
-    let color = gtk::ColorDialogButton::new(Some(dialog));
-    color.set_rgba(&gdk::RGBA::new(0.0, 0.72, 1.0, 1.0));
-    color.set_valign(gtk::Align::Center);
-    let color_row = adw::ActionRow::builder().title("Color").build();
-    color_row.add_suffix(&color);
-    color_row.set_activatable_widget(Some(&color));
-
-    // Color only matters for Static and Breathe.
-    let cr = color_row.clone();
-    effect.connect_selected_notify(move |e| cr.set_sensitive(e.selected() <= 1));
-
-    let apply = adw::ButtonRow::builder().title("Apply lighting").build();
-    apply.add_css_class("suggested-action");
-    let (u, node, e, c) = (ui.clone(), dev.node.clone(), effect.clone(), color.clone());
-    apply.connect_activated(move |_| {
-        let rgba = c.rgba();
-        let rgb = [(rgba.red() * 255.0) as u8, (rgba.green() * 255.0) as u8, (rgba.blue() * 255.0) as u8];
-        let effect = match e.selected() {
-            0 => Effect::Static(rgb),
-            1 => Effect::Breathe { color: rgb, period_ms: 3000, intensity: 100 },
-            2 => Effect::Cycle { period_ms: 5000, intensity: 100 },
-            3 => Effect::Wave { period_ms: 3000, intensity: 100, direction: 1 },
-            _ => Effect::Off,
-        };
-        let _ = u.cmd.send(Cmd::Light { node: node.clone(), effect });
-    });
-
-    let release = adw::ButtonRow::builder().title("Give lighting back to the device").build();
-    let (u, node) = (ui.clone(), dev.node.clone());
-    release.connect_activated(move |_| {
-        let _ = u.cmd.send(Cmd::ReleaseLight { node: node.clone() });
-    });
-
-    group.add(&effect);
-    group.add(&color_row);
-    group.add(&apply);
-    group.add(&release);
-    group
-}

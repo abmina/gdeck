@@ -93,7 +93,8 @@ levelbar.gd-battery block.empty {
 
 /* Page headings */
 preferencesgroup > box > box > box > label.heading,
-preferencesgroup .heading {
+preferencesgroup .heading,
+label.gd-section {
     text-transform: uppercase;
     letter-spacing: 0.18em;
     font-size: 0.8em;

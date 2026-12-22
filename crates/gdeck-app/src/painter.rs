@@ -45,6 +45,12 @@ const PAD: f64 = M + 18.65;
 
 /// Layout of the full-size G915 X, measured from a photo of the keyboard.
 /// Keys without an LED (LIGHTSPEED, Bluetooth, game mode, volume roller) are left out.
+/// Where each LED sits on the drawn G915 X layout: (id, center x, center y) in
+/// key units (x grows to the right, y downward). For host-drawn animations.
+pub fn led_positions() -> Vec<(u8, f64, f64)> {
+    g915x_layout().iter().map(|k| (k.id, k.x + k.w / 2.0, k.y + k.h / 2.0)).collect()
+}
+
 fn g915x_layout() -> Vec<Key> {
     let mut keys = Vec::new();
     let mut k = |id, label, x, y, w, h| keys.push(Key { id, label, x, y, w, h });

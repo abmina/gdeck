@@ -58,8 +58,17 @@ fn list(show_hidden: bool) {
             Protocol::Centurion => "Centurion",
         };
         println!(
-            "{}  ({node}, {:04x}:{:04x}, {proto} {}.{})",
-            dev.name, p.hidraw.vendor_id, p.hidraw.product_id, dev.protocol_version.0, dev.protocol_version.1
+            "{}  ({node}, {:04x}:{:04x}, {proto} {}.{}{})",
+            dev.name,
+            p.hidraw.vendor_id,
+            p.hidraw.product_id,
+            dev.protocol_version.0,
+            dev.protocol_version.1,
+            match dev.link() {
+                gdeck_core::Link::Cable => ", USB cable",
+                gdeck_core::Link::Receiver => ", via receiver",
+                gdeck_core::Link::Other => "",
+            }
         );
         if !dev.dongle_features.is_empty() {
             println!("  dongle features:");
@@ -231,8 +240,10 @@ fn light(args: &[String]) {
         "off" => Effect::Off,
         "static" | "rainbow" => Effect::Static(color),
         "breathe" => Effect::Breathe { color, period_ms: 3000, intensity: 100 },
-        "cycle" => Effect::Cycle { period_ms: 5000, intensity: 100 },
-        "wave" => Effect::Wave { period_ms: 3000, intensity: 100, direction: 1 },
+        "cycle" => Effect::Cycle { period_ms: 5000, intensity: 100, saturation: 255 },
+        "wave" => Effect::Wave { period_ms: 5000, intensity: 100, saturation: 255, direction: 1 },
+        "ripple" => Effect::Ripple { color, period_ms: 20, saturation: 255 },
+        "pulsar" => Effect::Pulsar { primary: color, secondary: [0x00, 0xB8, 0xFC], period_ms: 3000, intensity: 100 },
         _ => fail("effect", format!("unknown effect '{what}'")),
     };
 
@@ -287,9 +298,7 @@ fn apply(dev: &mut Device, what: &str, effect: &Effect, zones: &[lighting::Zone]
         let raw = lighting::encode_headset_effect(effect)?;
         return lighting::set_headset_effect(dev, &raw);
     }
-    for z in zones {
-        lighting::set_zone_effect(dev, z, effect)?;
-    }
+    lighting::set_effect(dev, zones, effect)?;
     if what == "rainbow" {
         let ids = lighting::per_key_ids(dev)?;
         if dev.feature(0x8100).is_some() {
@@ -353,6 +362,8 @@ fn watch(seconds: Option<u64>) {
                         }
                         println!();
                     }
+                    // Only how many keys are down: never what is typed.
+                    gdeck_core::Event::Keys(keys) => println!("{time} {}: keyboard report, {} key(s) down", dev.name, keys.len()),
                 }
             }
         }

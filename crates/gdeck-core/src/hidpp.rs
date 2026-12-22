@@ -16,6 +16,32 @@ use std::time::Duration;
 const SHORT: u8 = 0x10;
 const LONG: u8 = 0x11;
 const VERY_LONG: u8 = 0x12;
+/// Logitech NKRO keyboard input report (G915 X): [0x01, modifiers, bitmap of
+/// usages 0x04-0x73 (14 bytes), then 0x87-0x8B and 0x90-0x92 in one byte].
+const KEYBOARD: u8 = 0x01;
+
+/// Usages held down in a keyboard report.
+pub fn keys_down(r: &[u8]) -> Vec<u8> {
+    let mut keys = Vec::new();
+    let mut bits = |byte: u8, first: u8, count: u8| {
+        for b in 0..count {
+            if byte & (1 << b) != 0 {
+                keys.push(first + b);
+            }
+        }
+    };
+    if let Some(&m) = r.get(1) {
+        bits(m, 0xE0, 8);
+    }
+    for (i, &byte) in r.iter().skip(2).take(14).enumerate() {
+        bits(byte, 0x04 + 8 * i as u8, 8);
+    }
+    if let Some(&b) = r.get(16) {
+        bits(b, 0x87, 5);
+        bits(b >> 5, 0x90, 3);
+    }
+    keys
+}
 // A wireless device that has been quiet for a moment answers its first request
 // late (G915 X: ~1.2 s measured), so this must be well above one second.
 const TIMEOUT: Duration = Duration::from_millis(2500);
@@ -49,6 +75,9 @@ impl Channel for HidppChannel {
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             let Some(r) = self.dev.next_report(left)? else { return Ok(None) };
+            if r.first() == Some(&KEYBOARD) && r.len() >= 16 {
+                return Ok(Some(Notification::Keys(keys_down(&r))));
+            }
             if r.len() < 5 || !matches!(r[0], SHORT | LONG | VERY_LONG) {
                 if left.is_zero() && !self.dev.has_backlog() {
                     return Ok(None);
@@ -92,5 +121,20 @@ impl Channel for HidppChannel {
             }
             None
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn keyboard_report() {
+        // From a G Hub capture of the G915 X: F, then J, then nothing.
+        let f = [0x01, 0x00, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(super::keys_down(&f), vec![0x09]);
+        let j = [0x01, 0x00, 0x00, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(super::keys_down(&j), vec![0x0D]);
+        let shift_k = [0x01, 0x02, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(super::keys_down(&shift_k), vec![0xE1, 0x0E]);
+        assert!(super::keys_down(&[0x01; 1]).is_empty());
     }
 }

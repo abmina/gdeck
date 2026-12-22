@@ -1,7 +1,7 @@
 //! Device thread. Owns every open device so the window never blocks on I/O.
 //! The window sends `Cmd`s and receives `Event`s.
 
-use gdeck_core::lighting::{self, Effect, HeadsetEffectRaw, Rgb, Zone};
+use gdeck_core::lighting::{self, Effect, EffectKind, HeadsetEffectRaw, Rgb, Zone};
 use gdeck_core::settings::{self, Charging, Value};
 use gdeck_core::{Device, Protocol, discover};
 use std::path::PathBuf;
@@ -68,8 +68,12 @@ pub struct DeviceView {
     pub battery: Option<Result<BatteryView, String>>,
     pub settings: Vec<SettingView>,
     pub has_lighting: bool,
+    /// Receiver, cable, or neither (headset dongle, unknown).
+    pub link: gdeck_core::Link,
     /// Individually addressable LEDs (keys on a keyboard), for the per-key painter.
     pub led_ids: Vec<u8>,
+    /// Lighting effects this device can show, for the effect menu.
+    pub effects: Vec<EffectKind>,
 }
 
 pub enum Cmd {
@@ -87,6 +91,8 @@ pub enum Event {
     SettingChanged { node: PathBuf, key: String, result: Result<Value, String> },
     Lighting { node: PathBuf, result: Result<String, String> },
     Battery { node: PathBuf, battery: BatteryView },
+    /// Whether gdeck (host) or the device itself (onboard) controls the lighting.
+    LightControl { node: PathBuf, host: bool },
 }
 
 /// What we changed on a device to control its lighting, so it can be undone,
@@ -107,6 +113,8 @@ struct Claim {
     /// An idle report arrived during the grace period after applying; ask the
     /// device again at this time.
     recheck_idle_at: Option<Instant>,
+    /// Host-drawn animation (Starlight, Echo press), when that effect is on.
+    anim: Option<Anim>,
 }
 
 /// Where a claimed device is in its idle sequence.
@@ -159,7 +167,14 @@ fn run(rx: mpsc::Receiver<Cmd>, events: async_channel::Sender<Event>) {
             // 2. Events the devices send by themselves; wait briefly so commands stay responsive.
             let fds: Vec<_> = slots.iter().map(|s| s.dev.raw_fd()).collect();
             let backlog = slots.iter().any(|s| s.dev.has_backlog());
-            let wait = if backlog { Duration::ZERO } else { EVENT_WAIT };
+            let next_frame = slots
+                .iter()
+                .filter_map(|s| s.claim.as_ref()?.anim.as_ref())
+                .filter(|a| !a.is_idle())
+                .map(|a| a.next)
+                .min();
+            let until_frame = next_frame.map_or(EVENT_WAIT, |t| t.saturating_duration_since(Instant::now()));
+            let wait = if backlog { Duration::ZERO } else { EVENT_WAIT.min(until_frame) };
             let ready = gdeck_core::hidraw::poll_readable(&fds, wait);
             for (i, ready) in ready.into_iter().enumerate() {
                 if ready || slots[i].dev.has_backlog() {
@@ -171,6 +186,7 @@ fn run(rx: mpsc::Receiver<Cmd>, events: async_channel::Sender<Event>) {
             let now = Instant::now();
             for s in slots.iter_mut() {
                 tick_power(s, now);
+                tick_anim(s, now);
             }
             if now >= next_hotplug {
                 let current = hidraw_nodes();
@@ -207,6 +223,7 @@ fn run(rx: mpsc::Receiver<Cmd>, events: async_channel::Sender<Event>) {
                     Some(s) => apply_light(s, &effect),
                     None => Err("device is no longer connected".into()),
                 };
+                send_control(&slots, &node, &events);
                 let _ = events.send_blocking(Event::Lighting { node, result });
             }
             Cmd::PerKey { node, colors } => {
@@ -214,6 +231,7 @@ fn run(rx: mpsc::Receiver<Cmd>, events: async_channel::Sender<Event>) {
                     Some(s) => apply_per_key(s, colors),
                     None => Err("device is no longer connected".into()),
                 };
+                send_control(&slots, &node, &events);
                 // Only failures are worth a message; painting happens on every click.
                 if result.is_err() {
                     let _ = events.send_blocking(Event::Lighting { node, result });
@@ -226,6 +244,7 @@ fn run(rx: mpsc::Receiver<Cmd>, events: async_channel::Sender<Event>) {
                         .map_err(|e| e.to_string()),
                     None => Err("device is no longer connected".into()),
                 };
+                send_control(&slots, &node, &events);
                 let _ = events.send_blocking(Event::Lighting { node, result });
             }
             Cmd::Shutdown => break,
@@ -241,6 +260,15 @@ fn run(rx: mpsc::Receiver<Cmd>, events: async_channel::Sender<Event>) {
 fn handle_device_events(slot: &mut Slot, views: &mut [DeviceView], events: &async_channel::Sender<Event>) {
     let node = slot.dev.hidraw.node.clone();
     while let Ok(Some(ev)) = slot.dev.next_event(Duration::ZERO) {
+        if let gdeck_core::Event::Keys(keys) = &ev {
+            if let Some(claim) = slot.claim.as_mut() {
+                let ids = claim.led_ids.clone();
+                if let Some(anim) = claim.anim.as_mut() {
+                    anim.keys(keys, &ids, Instant::now());
+                }
+            }
+            continue;
+        }
         if let Some(active) = lighting::activity_from_event(&ev) {
             on_activity(slot, active);
             continue;
@@ -259,7 +287,7 @@ fn handle_device_events(slot: &mut Slot, views: &mut [DeviceView], events: &asyn
                 // Back from deep sleep or reconnected: re-read the battery.
                 settings::battery(&mut slot.dev).and_then(|r| r.ok())
             }
-            gdeck_core::Event::Connection(false) => None,
+            gdeck_core::Event::Connection(false) | gdeck_core::Event::Keys(_) => None,
             e @ gdeck_core::Event::Feature { .. } => settings::battery_from_event(e),
         };
         if let Some(b) = battery.map(battery_view) {
@@ -323,21 +351,54 @@ fn refresh(slots: &mut Vec<Slot>, views: &mut Vec<DeviceView>) {
                 };
                 let timers = if has_rgb { lighting::power_timers(&mut dev).unwrap_or((0, 0)) } else { (0, 0) };
                 v.led_ids = led_ids.clone();
+                v.effects = effect_kinds(&dev, &zones, &led_ids);
                 views.push(v);
                 slots.push(Slot { dev, zones, led_ids, timers, per_key_dirty_until: None, claim: None });
             }
             Err(e) => views.push(DeviceView {
                 node: p.hidraw.node.clone(),
                 name: p.hidraw.name.trim_start_matches("Logitech ").split(" - ").next().unwrap_or_default().to_string(),
-                kind: Kind::Other,
+                // The USB descriptor is readable even while the device sleeps.
+                kind: if p.hidraw.has_report(gdeck_core::centurion::REPORT_ADDRESSED)
+                    || p.hidraw.has_report(gdeck_core::centurion::REPORT_PLAIN)
+                {
+                    Kind::Headset
+                } else {
+                    Kind::Other
+                },
                 error: Some(e.to_string()),
                 battery: None,
                 settings: vec![],
                 has_lighting: false,
+                link: gdeck_core::Link::Other,
                 led_ids: vec![],
+                effects: vec![],
             }),
         }
     }
+    keep_order(views);
+}
+
+/// Keep the device list in the order devices were first seen. Plugging a
+/// device in by cable gives it a new hidraw node, which would otherwise move it
+/// to the end of the list. Devices are matched by name, which is the same over
+/// cable and receiver (an asleep device shows its USB name, which starts the same).
+fn keep_order(views: &mut [DeviceView]) {
+    thread_local! {
+        static SEEN: std::cell::RefCell<Vec<String>> = Default::default();
+    }
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        let rank = |seen: &[String], name: &str| {
+            seen.iter().position(|n| n == name || name.starts_with(n.as_str()) || n.starts_with(name))
+        };
+        for v in views.iter() {
+            if rank(&seen, &v.name).is_none() {
+                seen.push(v.name.clone());
+            }
+        }
+        views.sort_by_key(|v| rank(&seen, &v.name).unwrap_or(usize::MAX));
+    });
 }
 
 fn kind_of(dev: &Device) -> Kind {
@@ -366,7 +427,10 @@ fn view(dev: &mut Device) -> DeviceView {
         battery,
         settings,
         has_lighting: dev.feature(0x8071).is_some() || dev.feature(0x0621).is_some(),
+        // A headset talks through its own wireless dongle.
+        link: if dev.protocol() == Protocol::Centurion { gdeck_core::Link::Receiver } else { dev.link() },
         led_ids: vec![],
+        effects: vec![],
     }
 }
 
@@ -412,7 +476,7 @@ fn apply_light(s: &mut Slot, effect: &Effect) -> Result<String, String> {
     }
 
     if s.claim.is_none() {
-        if !matches!(effect, Effect::Static(_)) {
+        if !effect.uses_per_key() {
             if let Some(until) = s.per_key_dirty_until.take() {
                 let now = Instant::now();
                 if until > now {
@@ -443,11 +507,11 @@ fn apply_light(s: &mut Slot, effect: &Effect) -> Result<String, String> {
             power: Power::Active,
             applied_at: Instant::now(),
             recheck_idle_at: None,
+            anim: None,
         });
     } else if !headset {
         let claim = s.claim.as_mut().expect("checked above");
-        let needs_kbd_reset =
-            !claim.per_key.is_empty() && !matches!(effect, Effect::Static(_)) && s.dev.feature(0x8100).is_none();
+        let needs_kbd_reset = !claim.per_key.is_empty() && !effect.uses_per_key() && s.dev.feature(0x8100).is_none();
         let was_asleep = claim.power == Power::Asleep;
         claim.power = Power::Active;
         if !needs_kbd_reset {
@@ -464,7 +528,7 @@ fn apply_light(s: &mut Slot, effect: &Effect) -> Result<String, String> {
     let claim = s.claim.as_mut().expect("claimed above");
     claim.applied_at = Instant::now();
     claim.recheck_idle_at = None;
-    if !claim.per_key.is_empty() && !matches!(effect, Effect::Static(_)) && dev.feature(0x8100).is_none() {
+    if !claim.per_key.is_empty() && !effect.uses_per_key() && dev.feature(0x8100).is_none() {
         // Keyboard: per-key colors stay on top of every zone effect until the
         // LEDs are handed back, allowed to settle in onboard mode, and taken
         // again (verified on the G915 X with 1.5 s in kbd_breathe_test.py).
@@ -485,16 +549,19 @@ fn apply_light(s: &mut Slot, effect: &Effect) -> Result<String, String> {
     claim.effect = Some(*effect);
     // With a Static zone effect the per-key layer is what shows, and it still
     // holds whatever was painted last. Fill it with the color too.
-    claim.per_key = match effect {
-        Effect::Static(c) => claim.led_ids.iter().map(|&id| (id, *c)).collect(),
+    claim.per_key = match (effect, effect.zone_effect()) {
+        (Effect::Animation { style, color2, .. }, _) => {
+            let c = crate::animations::base_color(*style, *color2);
+            claim.led_ids.iter().map(|&id| (id, c)).collect()
+        }
+        (_, Effect::Static(c)) => claim.led_ids.iter().map(|&id| (id, c)).collect(),
         _ => vec![],
     };
+    claim.anim = if claim.led_ids.is_empty() { None } else { Anim::for_effect(effect) };
     if !claim.per_key.is_empty() {
         // Zone effect once (stops any animation), then the per-key frame.
-        for z in &claim.zones {
-            if let Err(e) = lighting::set_zone_effect(dev, z, effect) {
-                debug(dev, &format!("zone {} static failed: {e}", z.index));
-            }
+        if let Err(e) = lighting::set_effect(dev, &claim.zones, effect) {
+            debug(dev, &format!("{} failed: {e}", effect.name()));
         }
         paint(dev, claim, 100, true);
         return Ok(format!("{} applied", effect.name()));
@@ -505,26 +572,8 @@ fn apply_light(s: &mut Slot, effect: &Effect) -> Result<String, String> {
         lighting::set_headset_effect(dev, &raw).map_err(|e| e.to_string())?;
         return Ok(format!("{} applied", effect.name()));
     }
-    // Zones that lack the effect (e.g. Wave on a logo) are left as they are.
-    let mut skipped = Vec::new();
-    let mut applied = 0;
-    for z in &claim.zones {
-        match lighting::set_zone_effect(dev, z, effect) {
-            Ok(()) => applied += 1,
-            Err(e) => {
-                debug(dev, &format!("zone {} {} failed: {e}", z.index, effect.name()));
-                skipped.push(z.location_name())
-            }
-        }
-    }
-    if applied == 0 {
-        return Err(format!("{} isn't supported on this device", effect.name()));
-    }
-    if skipped.is_empty() {
-        Ok(format!("{} applied", effect.name()))
-    } else {
-        Ok(format!("{} applied (not supported on: {})", effect.name(), skipped.join(", ")))
-    }
+    lighting::set_effect(dev, &claim.zones, effect).map_err(|e| e.to_string())?;
+    Ok(format!("{} applied", effect.name()))
 }
 
 /// Discard idle notifications queued before `claim()` / `reset_power_timers()`
@@ -611,7 +660,7 @@ fn tick_power(s: &mut Slot, now: Instant) {
         Power::Dimming { step, next, sleep_at } if now >= next => {
             // Re-sending an animation restarts it, so only static colors fade
             // gradually; animations jump straight to the dim level.
-            let smooth = !claim.per_key.is_empty() || matches!(claim.effect, Some(Effect::Static(_)));
+            let smooth = !claim.per_key.is_empty() || claim.effect.is_some_and(|e| e.uses_per_key());
             let step = if smooth { step + 1 } else { DIM_STEPS };
             let pct = 100 - ((100 - DIM_PCT) as u16 * step as u16 / DIM_STEPS as u16) as u8;
             paint(&mut s.dev, claim, pct, false);
@@ -668,10 +717,244 @@ fn paint(dev: &mut Device, claim: &Claim, pct: u8, fresh: bool) {
         }
     } else if let Some(effect) = claim.effect {
         let effect = if pct == 100 { effect } else { effect.dimmed(pct) };
-        for z in &claim.zones {
-            if let Err(e) = lighting::set_zone_effect(dev, z, &effect) {
-                debug(dev, &format!("zone {} {} failed: {e}", z.index, effect.name()));
+        if let Err(e) = lighting::set_effect(dev, &claim.zones, &effect) {
+            debug(dev, &format!("{} failed: {e}", effect.name()));
+        }
+    }
+}
+
+/// Effects to offer for a device. Keyboard: everything its zones support plus
+/// host-drawn Starlight. Mouse: kept to what has been verified on it until a
+/// G Hub capture of the mouse is decoded.
+fn effect_kinds(dev: &Device, zones: &[Zone], led_ids: &[u8]) -> Vec<EffectKind> {
+    if dev.feature(0x0621).is_some() {
+        return vec![EffectKind::Off, EffectKind::Static, EffectKind::Breathe, EffectKind::Cycle, EffectKind::Wave];
+    }
+    let mut kinds = lighting::supported_kinds(zones);
+    let mouse = dev.feature(0x8100).is_some();
+    if mouse {
+        kinds.retain(|k| matches!(k, EffectKind::Off | EffectKind::Static | EffectKind::Breathe | EffectKind::Cycle));
+    } else if !led_ids.is_empty() && kinds.contains(&EffectKind::Static) {
+        kinds.push(EffectKind::Starlight);
+        kinds.push(EffectKind::Echo);
+    }
+    kinds
+}
+
+// ---------------------------------------------------------------------------
+// Host-drawn effects, done like G Hub does them (decoded from G Hub captures of
+// the G915 X): per-key frames about every 50 ms, only keys that changed.
+//
+// Starlight: stars appear at random keys, `stars` per `rate_ms`, each rising
+// from the sky color through white to the star color in 1 s and back in 1 s.
+// Echo press: a pressed key jumps to the press color and fades through white
+// to the background over `period_ms` (same easing as a rising star).
+// ---------------------------------------------------------------------------
+
+const FRAME: Duration = Duration::from_millis(50);
+const STAR_HALF: f32 = 1.0;
+
+enum Mode {
+    Starlight { sky: Rgb, star: Rgb, spawn_every: Duration, next_spawn: Instant },
+    Echo { press: Rgb, background: Rgb, fade: f32 },
+    /// gdeck's own animations (whole keyboard, see animations.rs).
+    Field(Box<crate::animations::Field>),
+}
+
+struct Anim {
+    mode: Mode,
+    /// Keys held down in the last keyboard report.
+    down: Vec<u8>,
+    /// Lit keys and when each one started.
+    lit: Vec<(u8, Instant)>,
+    /// Colors last sent, so a frame only carries keys that changed.
+    shown: std::collections::HashMap<u8, Rgb>,
+    next: Instant,
+    rng: u64,
+}
+
+impl Anim {
+    fn for_effect(effect: &Effect) -> Option<Anim> {
+        let mode = match *effect {
+            Effect::Starlight { sky, star, stars, rate_ms } => Mode::Starlight {
+                sky,
+                star,
+                spawn_every: Duration::from_millis(rate_ms as u64 / stars.max(1) as u64),
+                next_spawn: Instant::now(),
+            },
+            Effect::Echo { press, background, period_ms } => {
+                Mode::Echo { press, background, fade: period_ms.max(1) as f32 / 1000.0 }
+            }
+            Effect::Animation { style, color, color2, period_ms, brightness, intensity } => {
+                Mode::Field(Box::new(crate::animations::Field::new(
+                    style,
+                    color,
+                    color2,
+                    period_ms,
+                    brightness,
+                    intensity,
+                    &crate::painter::led_positions(),
+                )))
+            }
+            _ => return None,
+        };
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+        Some(Anim {
+            mode,
+            down: Vec::new(),
+            lit: Vec::new(),
+            shown: Default::default(),
+            next: Instant::now(),
+            rng: seed | 1,
+        })
+    }
+
+    fn random(&mut self, n: usize) -> usize {
+        // xorshift64
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng % n.max(1) as u64) as usize
+    }
+
+    /// Keyboard report: react to every key that just went down.
+    fn keys(&mut self, keys: &[u8], ids: &[u8], now: Instant) {
+        let pressed: Vec<u8> = keys
+            .iter()
+            .filter(|k| !self.down.contains(k))
+            .filter_map(|&k| lighting::led_for_usage(k))
+            .filter(|id| ids.contains(id))
+            .collect();
+        self.down = keys.to_vec();
+        if pressed.is_empty() {
+            return;
+        }
+        match &mut self.mode {
+            Mode::Echo { .. } => {
+                for id in pressed {
+                    self.lit.retain(|&(k, _)| k != id);
+                    self.lit.push((id, now));
+                }
+            }
+            Mode::Field(_) | Mode::Starlight { .. } => return,
+        }
+        // Draw the press right away instead of waiting for the next frame.
+        self.next = now;
+    }
+
+    /// The color shown when nothing is lit.
+    fn base(&self) -> Rgb {
+        match self.mode {
+            Mode::Starlight { sky, .. } => sky,
+            Mode::Echo { background, .. } => background,
+            Mode::Field(_) => [0; 3],
+        }
+    }
+
+    /// Color of a key lit `age` seconds ago, or None once it is back to the base.
+    fn color(&self, age: f32) -> Option<Rgb> {
+        let white = [255u8; 3];
+        let mix = |a: Rgb, b: Rgb, t: f32| -> Rgb {
+            std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
+        };
+        // G Hub's easing: speeding up toward white, slowing into the end color.
+        let rise = |from: Rgb, to: Rgb, t: f32| {
+            if t < 0.5 {
+                mix(from, white, (t * 2.0).powf(1.6))
+            } else {
+                mix(white, to, 1.0 - (1.0 - (t - 0.5) * 2.0).powf(1.6))
+            }
+        };
+        match self.mode {
+            Mode::Starlight { sky, star, .. } => match age / STAR_HALF {
+                t if t < 1.0 => Some(rise(sky, star, t)),
+                t if t < 2.0 => Some(rise(sky, star, 2.0 - t)),
+                _ => None,
+            },
+            Mode::Echo { press, background, fade, .. } => match age / fade {
+                t if t < 1.0 => Some(rise(press, background, t)),
+                _ => None,
+            },
+            Mode::Field(_) => None,
+        }
+    }
+
+    /// Changes for the frame at `now`.
+    fn frame(&mut self, now: Instant, ids: &[u8]) -> Vec<(u8, Rgb)> {
+        if let Mode::Field(f) = &mut self.mode {
+            let want = f.colors(now, ids);
+            let changed: Vec<_> = want.into_iter().filter(|(id, c)| self.shown.get(id) != Some(c)).collect();
+            for &(id, c) in &changed {
+                self.shown.insert(id, c);
+            }
+            return changed;
+        }
+        if let Mode::Starlight { spawn_every, next_spawn, .. } = self.mode {
+            let mut next_spawn = next_spawn;
+            while now >= next_spawn {
+                next_spawn += spawn_every;
+                let id = ids[self.random(ids.len())];
+                if !self.lit.iter().any(|&(k, _)| k == id) {
+                    self.lit.push((id, now));
+                }
+            }
+            if let Mode::Starlight { next_spawn: n, .. } = &mut self.mode {
+                *n = next_spawn;
             }
         }
+        let base = self.base();
+        let mut want: Vec<(u8, Rgb)> = Vec::new();
+        let mut done = Vec::new();
+        for &(id, start) in &self.lit {
+            match self.color(now.duration_since(start).as_secs_f32()) {
+                Some(c) => want.push((id, c)),
+                None => {
+                    want.push((id, base));
+                    done.push(id);
+                }
+            }
+        }
+        self.lit.retain(|(id, _)| !done.contains(id));
+        let changed: Vec<_> = want.into_iter().filter(|(id, c)| self.shown.get(id) != Some(c)).collect();
+        for &(id, c) in &changed {
+            self.shown.insert(id, c);
+        }
+        changed
+    }
+
+    /// Nothing to draw until something happens (Echo with no key fading).
+    fn is_idle(&self) -> bool {
+        match &self.mode {
+            Mode::Echo { .. } => self.lit.is_empty(),
+            Mode::Field(_) | Mode::Starlight { .. } => false,
+        }
+    }
+}
+
+/// Draw the next animation frame when one is due (only at full brightness).
+fn tick_anim(s: &mut Slot, now: Instant) {
+    let Some(claim) = s.claim.as_mut() else { return };
+    if claim.power != Power::Active {
+        return;
+    }
+    let ids = claim.led_ids.clone();
+    let Some(anim) = claim.anim.as_mut() else { return };
+    if now < anim.next || anim.is_idle() {
+        return;
+    }
+    // Skip missed frames instead of catching up.
+    anim.next = (anim.next + FRAME).max(now);
+    let changes = anim.frame(now, &ids);
+    if !changes.is_empty() {
+        if let Err(e) = lighting::set_per_key(&mut s.dev, &changes) {
+            debug(&s.dev, &format!("animation frame failed: {e}"));
+        }
+    }
+}
+
+/// Tell the window who controls `node`'s lighting now.
+fn send_control(slots: &[Slot], node: &std::path::Path, events: &async_channel::Sender<Event>) {
+    if let Some(s) = slots.iter().find(|s| s.dev.hidraw.node == node) {
+        let _ = events.send_blocking(Event::LightControl { node: node.to_path_buf(), host: s.claim.is_some() });
     }
 }

@@ -20,6 +20,8 @@ pub enum Notification {
     Feature { feature_index: u8, function: u8, data: Vec<u8> },
     /// The receiver reports the device connected (true) or disconnected (false).
     Connection(bool),
+    /// Keyboard report: HID usages of every key held down now.
+    Keys(Vec<u8>),
 }
 
 pub trait Channel: Send {

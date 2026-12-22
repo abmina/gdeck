@@ -16,5 +16,5 @@ pub mod lighting;
 pub mod settings;
 
 pub use channel::{Channel, Protocol};
-pub use device::{Device, Event, FeatureInfo, discover};
+pub use device::{Device, Event, FeatureInfo, Identity, Link, discover};
 pub use error::{Error, Result};

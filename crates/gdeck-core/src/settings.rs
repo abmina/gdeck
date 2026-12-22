@@ -14,6 +14,7 @@ pub mod id {
     pub const REPORT_RATE: u16 = 0x8060;
     pub const ONBOARD_PROFILES: u16 = 0x8100;
     pub const BRIGHTNESS_CONTROL: u16 = 0x8040;
+    pub const FULL_KEY_CUSTOMIZATION: u16 = 0x1B05;
 
     pub const CENTURION_BATTERY_SOC: u16 = 0x0104;
     pub const CENTURION_AUTO_SLEEP: u16 = 0x0108;
@@ -81,7 +82,7 @@ const WRITABLE: &[&str] = &[
     // report-rate: rejected (InvalidArgument) while the mouse is in onboard-profile mode;
     // it lives in the onboard profile, so it needs profile editing.
     "dpi", "wheel-hires", "wheel-invert", "brightness",
-    "sidetone", "mic-gain", "auto-sleep", "eco-mode",
+    "sidetone", "mic-gain", "auto-sleep", "eco-mode", "custom-assignment",
 ];
 
 fn is_writable(key: &str) -> bool {
@@ -185,6 +186,8 @@ const SETTINGS: &[(u16, &str, &str, Reader)] = &[
     (id::HIRES_WHEEL, "wheel-hires", "Scroll wheel high resolution", |d| read_wheel_bit(d, 0x02)),
     (id::HIRES_WHEEL, "wheel-invert", "Scroll wheel inverted", |d| read_wheel_bit(d, 0x04)),
     (id::BRIGHTNESS_CONTROL, "brightness", "Brightness", read_brightness),
+    // G Hub's "Custom assignment" switch: key remapping on/off (decoded from a G Hub capture).
+    (id::FULL_KEY_CUSTOMIZATION, "custom-assignment", "Custom assignments", |d| read_bool(d, id::FULL_KEY_CUSTOMIZATION, 1)),
     // Headset (Centurion)
     (id::HEADSET_SIDETONE, "sidetone", "Sidetone", read_sidetone),
     (id::HEADSET_MIC_GAIN, "mic-gain", "Mic gain", read_mic_gain),
@@ -406,6 +409,12 @@ pub fn write(dev: &mut Device, key: &str, value: &str) -> Result<Value> {
         "mic-gain" => set_mic_gain(dev, int(value)?)?,
         "auto-sleep" => set_auto_sleep(dev, int(value)?)?,
         "eco-mode" => set_flag(dev, id::HEADSET_BATTERY_SAVER, 0, 1, flag(value)?)?,
+        "custom-assignment" => {
+            // Exactly what G Hub sends: fn1 [01, on] then fn3 [01, on]; fn1 [] reads it back.
+            let on = flag(value)? as u8;
+            dev.call(id::FULL_KEY_CUSTOMIZATION, 1, &[0x01, on])?;
+            dev.call(id::FULL_KEY_CUSTOMIZATION, 3, &[0x01, on])?;
+        }
         k => match logivoice_feature(k) {
             // LogiVoice: getState is fn 1, setState is fn 0
             Some(feature) => set_flag(dev, feature, 1, 0, flag(value)?)?,
