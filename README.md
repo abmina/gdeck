@@ -1,5 +1,8 @@
 # gdeck
 
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![gdeck-core: GPL v2+](https://img.shields.io/badge/gdeck--core-GPLv2%2B-blue.svg)](crates/gdeck-core/COPYING)
+
 Control Logitech G keyboards, mice and headsets on Linux: lighting and
 animations, G-key macros, battery and device settings. gdeck talks to the
 devices directly (HID++ 2.0, and Logitech's newer Centurion protocol for
@@ -195,11 +198,14 @@ where it covers them, and USB captures of the devices for the rest.
 
 ## License
 
-- `crates/gdeck-core` (the protocol library): GPL-2.0-or-later, so its code
-  can be reused by GPLv2 projects such as the Linux kernel's HID drivers.
-- `crates/gdeck-app`, `crates/gdeck-cli` and `data/`: GPL-3.0-or-later.
+- `crates/gdeck-app`, `crates/gdeck-cli` and `data/`: GNU GPL version 3 or
+  (at your option) any later version, SPDX `GPL-3.0-or-later`. Full text:
+  [LICENSE](LICENSE).
+- `crates/gdeck-core` (the protocol library): GNU GPL version 2 or (at your
+  option) any later version, SPDX `GPL-2.0-or-later`, so its code can be
+  reused by GPLv2 projects such as the Linux kernel's HID drivers. Full text:
+  [crates/gdeck-core/COPYING](crates/gdeck-core/COPYING).
 
-See [LICENSE](LICENSE), [COPYING.GPL-2](COPYING.GPL-2) and
-[COPYING.GPL-3](COPYING.GPL-3).
+Copyright (C) 2026 The gdeck contributors.
 
 Logitech, Logitech G, LIGHTSPEED and G HUB are trademarks of Logitech.
