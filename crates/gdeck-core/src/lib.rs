@@ -14,7 +14,8 @@ pub mod hidpp;
 pub mod hidraw;
 pub mod lighting;
 pub mod settings;
+pub mod uinput;
 
 pub use channel::{Channel, Protocol};
-pub use device::{Device, Event, FeatureInfo, Identity, Link, discover};
+pub use device::{Device, Event, FeatureInfo, Identity, Link, discover, probe};
 pub use error::{Error, Result};

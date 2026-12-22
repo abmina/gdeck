@@ -1,7 +1,11 @@
+mod about;
 mod animations;
+mod gkeys;
+mod gkeys_page;
 mod lighting_panel;
 mod painter;
 mod theme;
+mod tray;
 mod worker;
 
 use adw::prelude::*;
@@ -13,7 +17,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 use worker::{Cmd, DeviceView, Event, Kind};
 
-const APP_ID: &str = "io.github.gdeck";
+pub(crate) const APP_ID: &str = "io.github.gdeck";
 
 enum Control {
     Spin(adw::SpinRow),
@@ -21,7 +25,7 @@ enum Control {
     Text(gtk::Label),
 }
 
-struct Ui {
+pub(crate) struct Ui {
     cmd: mpsc::Sender<Cmd>,
     devices: RefCell<Vec<DeviceView>>,
     selected: Cell<usize>,
@@ -52,17 +56,29 @@ fn main() -> glib::ExitCode {
     let app = adw::Application::builder().application_id(APP_ID).build();
     let worker: Rc<RefCell<Option<(mpsc::Sender<Cmd>, std::thread::JoinHandle<()>)>>> = Rc::default();
 
+    // `--background`: start in the tray without opening the window (login).
+    let mut args: Vec<String> = std::env::args().collect();
+    let background = args.iter().any(|a| a == "--background");
+    args.retain(|a| a != "--background");
+
     let w = worker.clone();
     app.connect_activate(move |app| {
-        if let Some(win) = app.active_window() {
+        // Launched again while running (menu, tray, second start): show the window.
+        if let Some(win) = app.windows().first() {
             win.present();
             return;
         }
         theme::apply();
+        // Typed text (G-key macros) follows the desktop's keyboard layout.
+        if let Some(display) = gtk::gdk::Display::default() {
+            gkeys::learn_layout(&display);
+        }
+        start_tray(app);
         let (ev_tx, ev_rx) = async_channel::unbounded();
         let (cmd, handle) = worker::spawn(ev_tx);
         *w.borrow_mut() = Some((cmd.clone(), handle));
-        build_window(app, cmd, ev_rx);
+        let has_tray = TRAY.with(|t| t.borrow().is_some());
+        build_window(app, cmd, ev_rx, !(background && has_tray));
     });
 
     // On quit, let the device thread hand lighting back before the process exits.
@@ -85,10 +101,100 @@ fn main() -> glib::ExitCode {
         }
         glib::ControlFlow::Continue
     });
-    app.run()
+    app.run_with_args(&args)
 }
 
-fn build_window(app: &adw::Application, cmd: mpsc::Sender<Cmd>, events: async_channel::Receiver<Event>) {
+thread_local! {
+    /// The status area icon, when the desktop has one.
+    static TRAY: RefCell<Option<tray::Handle>> = const { RefCell::new(None) };
+    /// Keeps the app running while its window is hidden.
+    static HOLD: RefCell<Option<gtk::gio::ApplicationHoldGuard>> = const { RefCell::new(None) };
+    /// The window's state, for tray actions.
+    static UI: RefCell<Option<Rc<Ui>>> = const { RefCell::new(None) };
+}
+
+/// Put gdeck in the status area and handle what its menu asks for.
+fn start_tray(app: &adw::Application) {
+    let (tx, rx) = async_channel::unbounded();
+    let Some(handle) = tray::spawn(tx) else { return };
+    TRAY.with(|t| t.replace(Some(handle)));
+    HOLD.with(|h| h.replace(Some(app.hold())));
+    let app = app.clone();
+    glib::spawn_future_local(async move {
+        while let Ok(cmd) = rx.recv().await {
+            let win = app.windows().first().cloned();
+            match cmd {
+                tray::TrayCmd::Toggle => match win {
+                    Some(w) if w.is_visible() && w.is_active() => w.set_visible(false),
+                    Some(w) => w.present(),
+                    None => {}
+                },
+                tray::TrayCmd::Show => {
+                    if let Some(w) = win {
+                        w.present();
+                    }
+                }
+                tray::TrayCmd::Quit => app.quit(),
+                tray::TrayCmd::Refresh => {
+                    if let Some(ui) = UI.with(|u| u.borrow().clone()) {
+                        let _ = ui.cmd.send(Cmd::Refresh);
+                    }
+                }
+                tray::TrayCmd::Onboard { node, on } => {
+                    if let Some(ui) = UI.with(|u| u.borrow().clone()) {
+                        lighting_panel::set_onboard(&ui.cmd, &node, on);
+                    }
+                }
+                tray::TrayCmd::Effect { node, kind } => {
+                    if let Some(ui) = UI.with(|u| u.borrow().clone()) {
+                        lighting_panel::choose(&ui.cmd, &node, kind);
+                        // The device's page on screen shows the new choice.
+                        let shown = ui.devices.borrow().get(ui.selected.get()).is_some_and(|d| d.node == node);
+                        if shown {
+                            show_device(&ui);
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Tell the tray what the device list shows.
+fn update_tray(ui: &Ui) {
+    let lines: Vec<tray::DeviceLine> = ui
+        .devices
+        .borrow()
+        .iter()
+        .map(|d| {
+            let lighting = d.has_lighting && d.error.is_none();
+            tray::DeviceLine {
+                node: d.node.clone(),
+                name: d.name.clone(),
+                status: match (&d.error, &d.battery) {
+                    (Some(_), _) => "asleep or offline".into(),
+                    (None, Some(Ok(b))) => format!("battery {}", b.text()),
+                    _ => "connected".into(),
+                },
+                presets: if lighting { d.effects.clone() } else { vec![] },
+                animations: if lighting && d.kind == Kind::Keyboard && !d.led_ids.is_empty() {
+                    gdeck_core::lighting::EffectKind::ANIMATIONS.to_vec()
+                } else {
+                    vec![]
+                },
+                onboard: !lighting_panel::is_host(&d.node),
+                current: lighting_panel::current(&d.node),
+            }
+        })
+        .collect();
+    TRAY.with(|t| {
+        if let Some(h) = t.borrow().as_ref() {
+            tray::set_devices(h, lines);
+        }
+    });
+}
+
+fn build_window(app: &adw::Application, cmd: mpsc::Sender<Cmd>, events: async_channel::Receiver<Event>, show: bool) {
     let sidebar = gtk::ListBox::new();
     sidebar.add_css_class("navigation-sidebar");
 
@@ -107,6 +213,8 @@ fn build_window(app: &adw::Application, cmd: mpsc::Sender<Cmd>, events: async_ch
     let sidebar_view = adw::ToolbarView::new();
     sidebar_view.add_top_bar(&sidebar_header);
     sidebar_view.set_content(Some(&gtk::ScrolledWindow::builder().child(&sidebar).vexpand(true).build()));
+    let (footer, about_button) = about::footer();
+    sidebar_view.add_bottom_bar(&footer);
 
     let content = adw::ToolbarView::new();
     content.add_top_bar(&adw::HeaderBar::new());
@@ -122,9 +230,13 @@ fn build_window(app: &adw::Application, cmd: mpsc::Sender<Cmd>, events: async_ch
     let toasts = adw::ToastOverlay::new();
     toasts.set_child(Some(&split));
 
+    // Taskbar and window icon: io.github.gdeck from the icon theme
+    // (data/icons, installed by data/install.sh).
+    gtk::Window::set_default_icon_name(APP_ID);
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("gdeck")
+        .icon_name(APP_ID)
         .default_width(960)
         .default_height(700)
         .content(&toasts)
@@ -145,6 +257,9 @@ fn build_window(app: &adw::Application, cmd: mpsc::Sender<Cmd>, events: async_ch
         page_battery: RefCell::default(),
     });
 
+    UI.with(|u| u.replace(Some(ui.clone())));
+    let u = ui.clone();
+    about_button.connect_clicked(move |b| about::show(&u, b));
     let u = ui.clone();
     ui.sidebar.connect_row_selected(move |_, row| {
         if let Some(row) = row {
@@ -161,11 +276,27 @@ fn build_window(app: &adw::Application, cmd: mpsc::Sender<Cmd>, events: async_ch
     let u = ui.clone();
     glib::spawn_future_local(async move {
         while let Ok(ev) = events.recv().await {
+            let refresh_tray = matches!(ev, Event::Devices(_) | Event::Battery { .. } | Event::LightControl { .. });
             handle_event(&u, ev);
+            if refresh_tray {
+                update_tray(&u);
+            }
         }
     });
 
-    window.present();
+    // With a tray icon, closing the window only hides it; gdeck keeps running.
+    window.connect_close_request(|w| {
+        if TRAY.with(|t| t.borrow().is_some()) {
+            w.set_visible(false);
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+
+    if show {
+        window.present();
+    }
 }
 
 fn placeholder(title: &str, description: &str) -> adw::StatusPage {
@@ -281,7 +412,7 @@ fn rebuild_sidebar(ui: &Rc<Ui>) {
     show_device(ui);
 }
 
-fn link_text(link: gdeck_core::Link) -> Option<&'static str> {
+pub(crate) fn link_text(link: gdeck_core::Link) -> Option<&'static str> {
     match link {
         gdeck_core::Link::Cable => Some("USB cable"),
         gdeck_core::Link::Receiver => Some("LIGHTSPEED receiver"),
@@ -329,7 +460,7 @@ fn show_device(ui: &Rc<Ui>) {
     if let Some(err) = &dev.error {
         let page = placeholder(
             &format!("{} isn't answering", dev.name),
-            &format!("It is probably asleep. Wake it up (press a key, move it), then press refresh.\n\n({err})"),
+            &format!("It is switched off or asleep. It shows up here by itself once it is on and awake.\n\n({err})"),
         );
         page.set_icon_name(Some(icon_for(dev.kind)));
         ui.content.set_content(Some(&page));
@@ -385,10 +516,38 @@ fn show_device(ui: &Rc<Ui>) {
     body.set_margin_bottom(24);
     body.set_margin_start(12);
     body.set_margin_end(12);
-    body.append(&columns);
-    if let Some(presets) = lighting {
-        body.append(&lighting_section(ui, dev, presets));
+    // One tab each: Device (control and settings), G-Key Macros, Lighting.
+    let stack = adw::ViewStack::new();
+    stack.set_vhomogeneous(false);
+    stack.add_titled_with_icon(&columns, Some("device"), "Device", "preferences-system-symbolic");
+    if dev.kind == Kind::Keyboard {
+        stack.add_titled_with_icon(&gkeys_page::page(ui.toasts.clone()), Some("gkeys"), "G-Key Macros", "input-keyboard-symbolic");
     }
+    if let Some(presets) = lighting {
+        stack.add_titled_with_icon(&lighting_section(ui, dev, presets), Some("lighting"), "Lighting", "weather-clear-night-symbolic");
+    }
+    let tab = DEVICE_TAB.with(|t| t.borrow().clone());
+    if stack.child_by_name(&tab).is_some() {
+        stack.set_visible_child_name(&tab);
+    }
+    stack.connect_visible_child_name_notify(|st| {
+        // A page being taken down also changes its visible tab; only clicks count.
+        if !st.is_mapped() {
+            return;
+        }
+        if let Some(name) = st.visible_child_name() {
+            DEVICE_TAB.with(|t| *t.borrow_mut() = name.to_string());
+        }
+    });
+    if stack.pages().n_items() > 1 {
+        let tabs = adw::InlineViewSwitcher::builder()
+            .stack(&stack)
+            .display_mode(adw::InlineViewSwitcherDisplayMode::Both)
+            .halign(gtk::Align::Center)
+            .build();
+        body.append(&tabs);
+    }
+    body.append(&stack);
     let clamp = adw::Clamp::builder().maximum_size(1500).tightening_threshold(1100).child(&body).build();
     let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&clamp).build();
     let page = adw::BreakpointBin::new();
@@ -406,6 +565,11 @@ fn show_device(ui: &Rc<Ui>) {
 }
 
 thread_local! {
+    /// Device page tab last shown (device, gkeys, lighting).
+    static DEVICE_TAB: RefCell<String> = RefCell::new("device".into());
+}
+
+thread_local! {
     /// Lighting tab last shown, kept across page switches.
     static LIGHTING_TAB: RefCell<String> = RefCell::new("presets".into());
 }
@@ -414,11 +578,8 @@ thread_local! {
 /// Presets (effects), Freestyle (per-key painting), Animations.
 fn lighting_section(ui: &Rc<Ui>, dev: &DeviceView, presets: adw::PreferencesGroup) -> gtk::Widget {
     let section = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    let title = gtk::Label::builder().label("Lighting").xalign(0.0).build();
-    title.add_css_class("gd-section");
-    title.set_margin_start(6);
-    section.append(&title);
-    if dev.led_ids.is_empty() {
+    // Freestyle and Animations draw the keyboard layout: keyboards only.
+    if dev.kind != Kind::Keyboard || dev.led_ids.is_empty() {
         section.append(&presets);
         return section.upcast();
     }
@@ -431,6 +592,9 @@ fn lighting_section(ui: &Rc<Ui>, dev: &DeviceView, presets: adw::PreferencesGrou
     stack.add_titled(&animations, Some("animations"), "Animations");
     LIGHTING_TAB.with(|t| stack.set_visible_child_name(&t.borrow()));
     stack.connect_visible_child_name_notify(|st| {
+        if !st.is_mapped() {
+            return;
+        }
         if let Some(name) = st.visible_child_name() {
             LIGHTING_TAB.with(|t| *t.borrow_mut() = name.to_string());
         }

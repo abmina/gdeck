@@ -3,7 +3,7 @@ name = "gdeck-app"
 description = "GTK4 app for Logitech G peripherals"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "GPL-3.0-or-later"
 
 [[bin]]
 name = "gdeck-app"
@@ -13,5 +13,6 @@ path = "src/main.rs"
 gdeck-core.workspace = true
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_7"] }
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 async-channel = "2"
 libc = { workspace = true }

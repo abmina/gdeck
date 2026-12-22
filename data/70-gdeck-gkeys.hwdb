@@ -1,0 +1,22 @@
+# gdeck: give the G915 X's G-keys key codes the desktop ignores, so a G-key
+# plays only the macro gdeck assigns to it. Without this, G1..G9 reach the
+# desktop as F13..F21, and F20/F21 mute the microphone and toggle the touchpad.
+# gdeck reads the keyboard's own report, so it still sees every G-key.
+#
+# Install:   sudo install -m644 data/70-gdeck-gkeys.hwdb /etc/udev/hwdb.d/
+#            sudo systemd-hwdb update && sudo udevadm trigger --subsystem-match=input
+# Undo:      sudo rm /etc/udev/hwdb.d/70-gdeck-gkeys.hwdb, then the same two commands.
+
+# Via the LIGHTSPEED receiver, USB cable, Bluetooth
+evdev:input:b0003v046Dp40B5*
+evdev:input:b0003v046DpC356*
+evdev:input:b0005v046DpB38A*
+ KEYBOARD_KEY_70068=macro1
+ KEYBOARD_KEY_70069=macro2
+ KEYBOARD_KEY_7006a=macro3
+ KEYBOARD_KEY_7006b=macro4
+ KEYBOARD_KEY_7006c=macro5
+ KEYBOARD_KEY_7006d=macro6
+ KEYBOARD_KEY_7006e=macro7
+ KEYBOARD_KEY_7006f=macro8
+ KEYBOARD_KEY_70070=macro9

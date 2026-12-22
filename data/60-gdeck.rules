@@ -1,0 +1,12 @@
+# gdeck: let the logged-in user open Logitech HID devices (hidraw), so gdeck
+# can talk HID++ to them without root. Same scope as Solaar's rule, nothing more.
+# Install: sudo install -m644 data/60-gdeck.rules /etc/udev/rules.d/
+#          sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=hidraw
+# uinput: lets gdeck type G-key macros (keystrokes, text) for the logged-in user.
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+ACTION=="remove", GOTO="gdeck_end"
+SUBSYSTEM!="hidraw", GOTO="gdeck_end"
+ATTRS{idVendor}=="046d", TAG+="uaccess"
+# Bluetooth-connected Logitech devices
+KERNELS=="0005:046D:*", TAG+="uaccess"
+LABEL="gdeck_end"

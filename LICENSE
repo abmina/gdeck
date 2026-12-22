@@ -1,0 +1,22 @@
+gdeck is free software. Its parts are licensed as follows.
+
+  crates/gdeck-core   (the device protocol library)
+      GNU General Public License, version 2 or (at your option) any later
+      version: SPDX GPL-2.0-or-later. Full text: COPYING.GPL-2.
+      Kept on version 2 so the protocol code can be reused by GPLv2 projects
+      such as the Linux kernel's HID drivers.
+
+  crates/gdeck-app    (the gdeck window, tray icon and G-key macros)
+  crates/gdeck-cli    (the gdeck command-line tool)
+  data/               (icon, desktop entry, udev rule, hwdb file, install script)
+      GNU General Public License, version 3 or (at your option) any later
+      version: SPDX GPL-3.0-or-later. Full text: COPYING.GPL-3.
+
+Copyright (C) 2026 The gdeck contributors
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the license texts for details.
+
+Logitech, Logitech G, LIGHTSPEED and G HUB are trademarks of Logitech. gdeck
+is an independent project and is not affiliated with or endorsed by Logitech.

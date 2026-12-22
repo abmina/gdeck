@@ -220,19 +220,20 @@ pub fn discover() -> Vec<Probe> {
 }
 
 fn probe_all() -> Vec<Probe> {
-    hidraw::enumerate(Some(hidraw::LOGITECH_VID))
-        .into_iter()
-        .filter_map(|info| {
-            let result = if info.has_report(centurion::REPORT_ADDRESSED) || info.has_report(centurion::REPORT_PLAIN) {
-                open_centurion(&info)
-            } else if (info.has_report(0x10) || info.has_report(0x11)) && !RECEIVER_PIDS.contains(&info.product_id) {
-                open_hidpp(&info)
-            } else {
-                return None;
-            };
-            Some(Probe { hidraw: info, result })
-        })
-        .collect()
+    hidraw::enumerate(Some(hidraw::LOGITECH_VID)).into_iter().filter_map(probe).collect()
+}
+
+/// Try to open one hidraw node as a device. `None` when the node is not one
+/// gdeck talks to (a receiver's own node, a keyboard's plain input node, ...).
+pub fn probe(info: HidrawInfo) -> Option<Probe> {
+    let result = if info.has_report(centurion::REPORT_ADDRESSED) || info.has_report(centurion::REPORT_PLAIN) {
+        open_centurion(&info)
+    } else if (info.has_report(0x10) || info.has_report(0x11)) && !RECEIVER_PIDS.contains(&info.product_id) {
+        open_hidpp(&info)
+    } else {
+        return None;
+    };
+    Some(Probe { hidraw: info, result })
 }
 
 pub fn open_hidpp(info: &HidrawInfo) -> Result<Device> {

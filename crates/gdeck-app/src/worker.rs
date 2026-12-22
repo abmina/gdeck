@@ -15,6 +15,10 @@ const EVENT_WAIT: Duration = Duration::from_millis(100);
 /// How often it checks for devices appearing or disappearing (e.g. a cable
 /// plugged in switches a mouse from the receiver to a direct USB connection).
 const HOTPLUG_POLL: Duration = Duration::from_secs(3);
+/// How often to look again for devices that were asleep or powered off.
+const OFFLINE_RETRY: Duration = Duration::from_secs(5);
+/// After a headset's dongle says it is back, wait this long before asking it.
+const RECONNECT_WAIT: Duration = Duration::from_millis(500);
 /// Idle dimming while gdeck owns the LEDs: fade to this brightness...
 const DIM_PCT: u8 = 30;
 /// ...in this many steps...
@@ -138,6 +142,14 @@ struct Slot {
     /// keyboard per-key overlay.
     per_key_dirty_until: Option<Instant>,
     claim: Option<Claim>,
+    /// A receiver device that lost its link (switched off or deep asleep). It
+    /// keeps its slot, and its lighting, until the receiver says it is back.
+    offline: bool,
+    /// When to ask a device that came back for its state; and how often that failed.
+    reconnect_at: Option<Instant>,
+    reconnect_tries: u8,
+    /// G-keys held in the last keyboard report, one bit each (bit 0 = G1).
+    gkeys: u16,
 }
 
 pub fn spawn(events: async_channel::Sender<Event>) -> (mpsc::Sender<Cmd>, std::thread::JoinHandle<()>) {
@@ -155,6 +167,11 @@ fn run(rx: mpsc::Receiver<Cmd>, events: async_channel::Sender<Event>) {
     let mut nodes = hidraw_nodes();
     let mut next_battery = Instant::now() + BATTERY_POLL;
     let mut next_hotplug = Instant::now() + HOTPLUG_POLL;
+    let mut retry: Option<mpsc::Receiver<(DeviceView, Slot)>> = None;
+    let mut next_retry = Instant::now() + OFFLINE_RETRY;
+    // Headsets that were switched off, kept open to hear their dongle say
+    // when they are back, so they can be looked for at once.
+    let mut dormant: Vec<Device> = Vec::new();
     loop {
         // 1. Commands from the window.
         let cmd = match rx.try_recv() {
@@ -165,7 +182,8 @@ fn run(rx: mpsc::Receiver<Cmd>, events: async_channel::Sender<Event>) {
 
         let Some(cmd) = cmd else {
             // 2. Events the devices send by themselves; wait briefly so commands stay responsive.
-            let fds: Vec<_> = slots.iter().map(|s| s.dev.raw_fd()).collect();
+            let mut fds: Vec<_> = slots.iter().map(|s| s.dev.raw_fd()).collect();
+            fds.extend(dormant.iter().map(|d| d.raw_fd()));
             let backlog = slots.iter().any(|s| s.dev.has_backlog());
             let next_frame = slots
                 .iter()
@@ -176,15 +194,50 @@ fn run(rx: mpsc::Receiver<Cmd>, events: async_channel::Sender<Event>) {
             let until_frame = next_frame.map_or(EVENT_WAIT, |t| t.saturating_duration_since(Instant::now()));
             let wait = if backlog { Duration::ZERO } else { EVENT_WAIT.min(until_frame) };
             let ready = gdeck_core::hidraw::poll_readable(&fds, wait);
-            for (i, ready) in ready.into_iter().enumerate() {
-                if ready || slots[i].dev.has_backlog() {
-                    handle_device_events(&mut slots[i], &mut views, &events);
+            let mut gone = Vec::new();
+            let (ready_slots, ready_dormant) = ready.split_at(slots.len());
+            for (i, &ready) in ready_slots.iter().enumerate() {
+                if (ready || slots[i].dev.has_backlog()) && handle_device_events(&mut slots[i], &mut views, &events) {
+                    gone.push(i);
                 }
+            }
+            let mut ready_dormant = ready_dormant.iter();
+            dormant.retain_mut(|d| {
+                let ready = ready_dormant.next().copied().unwrap_or(false);
+                if !ready && !d.has_backlog() {
+                    return true;
+                }
+                loop {
+                    match d.next_event(Duration::ZERO) {
+                        Ok(Some(gdeck_core::Event::Connection(true))) if retry.is_none() => {
+                            // Give the headset a moment to finish connecting.
+                            next_retry = Instant::now() + RECONNECT_WAIT;
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => return true,
+                        // The dongle was unplugged; the hotplug scan takes it from here.
+                        Err(_) => return false,
+                    }
+                }
+            });
+            if !gone.is_empty() {
+                for i in gone.into_iter().rev() {
+                    let s = slots.remove(i);
+                    mark_offline(&mut views, &s.dev.hidraw.node, "switched off".into());
+                    dormant.push(s.dev);
+                }
+                let _ = events.send_blocking(Event::Devices(views.clone()));
             }
 
             // 3. Timers: idle dimming, then fallbacks.
             let now = Instant::now();
             for s in slots.iter_mut() {
+                if s.offline {
+                    if s.reconnect_at.is_some_and(|at| now >= at) {
+                        reconnect(s, &mut views, &events);
+                    }
+                    continue;
+                }
                 tick_power(s, now);
                 tick_anim(s, now);
             }
@@ -194,11 +247,44 @@ fn run(rx: mpsc::Receiver<Cmd>, events: async_channel::Sender<Event>) {
                     // Give the kernel a moment to finish setting the new device up.
                     std::thread::sleep(Duration::from_millis(1500));
                     nodes = hidraw_nodes();
+                    retry = None;
+                    dormant.clear();
                     refresh(&mut slots, &mut views);
                     let _ = events.send_blocking(Event::Devices(views.clone()));
                     next_battery = Instant::now() + BATTERY_POLL;
                 }
                 next_hotplug = Instant::now() + HOTPLUG_POLL;
+            }
+            // Devices that were asleep or off: add them as soon as they answer.
+            if let Some(rx) = &retry {
+                let mut changed = false;
+                let mut done = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok((v, slot)) => {
+                            let node = v.node.clone();
+                            if adopt(&mut slots, &mut views, v, slot) {
+                                dormant.retain(|d| d.hidraw.node != node);
+                                changed = true;
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            done = true;
+                            break;
+                        }
+                    }
+                }
+                if changed {
+                    let _ = events.send_blocking(Event::Devices(views.clone()));
+                }
+                if done {
+                    retry = None;
+                    next_retry = Instant::now() + OFFLINE_RETRY;
+                }
+            } else if now >= next_retry {
+                retry = spawn_retry(&views, &slots);
+                next_retry = Instant::now() + OFFLINE_RETRY;
             }
             if now >= next_battery {
                 poll_batteries(&mut slots, &mut views, &events);
@@ -208,18 +294,20 @@ fn run(rx: mpsc::Receiver<Cmd>, events: async_channel::Sender<Event>) {
         };
         match cmd {
             Cmd::Refresh => {
+                retry = None;
+                dormant.clear();
                 refresh(&mut slots, &mut views);
                 let _ = events.send_blocking(Event::Devices(views.clone()));
             }
             Cmd::Set { node, key, value } => {
-                let result = match slots.iter_mut().find(|s| s.dev.hidraw.node == node) {
+                let result = match slots.iter_mut().find(|s| s.dev.hidraw.node == node && !s.offline) {
                     Some(s) => settings::write(&mut s.dev, &key, &value).map_err(|e| e.to_string()),
                     None => Err("device is no longer connected".into()),
                 };
                 let _ = events.send_blocking(Event::SettingChanged { node, key, result });
             }
             Cmd::Light { node, effect } => {
-                let result = match slots.iter_mut().find(|s| s.dev.hidraw.node == node) {
+                let result = match slots.iter_mut().find(|s| s.dev.hidraw.node == node && !s.offline) {
                     Some(s) => apply_light(s, &effect),
                     None => Err("device is no longer connected".into()),
                 };
@@ -227,7 +315,7 @@ fn run(rx: mpsc::Receiver<Cmd>, events: async_channel::Sender<Event>) {
                 let _ = events.send_blocking(Event::Lighting { node, result });
             }
             Cmd::PerKey { node, colors } => {
-                let result = match slots.iter_mut().find(|s| s.dev.hidraw.node == node) {
+                let result = match slots.iter_mut().find(|s| s.dev.hidraw.node == node && !s.offline) {
                     Some(s) => apply_per_key(s, colors),
                     None => Err("device is no longer connected".into()),
                 };
@@ -238,7 +326,7 @@ fn run(rx: mpsc::Receiver<Cmd>, events: async_channel::Sender<Event>) {
                 }
             }
             Cmd::ReleaseLight { node } => {
-                let result = match slots.iter_mut().find(|s| s.dev.hidraw.node == node) {
+                let result = match slots.iter_mut().find(|s| s.dev.hidraw.node == node && !s.offline) {
                     Some(s) => release_light(s)
                         .map(|_| "Lighting handed back to the device".to_string())
                         .map_err(|e| e.to_string()),
@@ -251,16 +339,50 @@ fn run(rx: mpsc::Receiver<Cmd>, events: async_channel::Sender<Event>) {
         }
     }
     // Leave every device the way the firmware expects it.
-    for s in &mut slots {
+    for s in slots.iter_mut().filter(|s| !s.offline) {
         let _ = release_light(s);
     }
 }
 
 /// Process everything a device sent by itself.
-fn handle_device_events(slot: &mut Slot, views: &mut [DeviceView], events: &async_channel::Sender<Event>) {
+/// True when the device said it went away (the headset was switched off).
+fn handle_device_events(slot: &mut Slot, views: &mut [DeviceView], events: &async_channel::Sender<Event>) -> bool {
     let node = slot.dev.hidraw.node.clone();
     while let Ok(Some(ev)) = slot.dev.next_event(Duration::ZERO) {
+        // The headset's dongle says at once when the headset is switched off.
+        // Receiver devices send the same when they doze off, so they stay.
+        if matches!(ev, gdeck_core::Event::Connection(false)) && slot.dev.protocol() == Protocol::Centurion {
+            return true;
+        }
+        // Mouse and keyboard: the receiver says when the link drops and when
+        // it is back. Firmware forgets host lighting over a power cycle, so it
+        // is applied again on return.
+        if slot.dev.protocol() != Protocol::Centurion {
+            match ev {
+                gdeck_core::Event::Connection(false) if !slot.offline => {
+                    slot.offline = true;
+                    slot.reconnect_at = None;
+                    mark_offline(views, &node, "switched off or asleep".into());
+                    let _ = events.send_blocking(Event::Devices(views.to_vec()));
+                    continue;
+                }
+                gdeck_core::Event::Connection(true) if slot.offline => {
+                    slot.reconnect_at = Some(Instant::now() + RECONNECT_WAIT);
+                    slot.reconnect_tries = 0;
+                    continue;
+                }
+                _ if slot.offline => continue,
+                _ => {}
+            }
+        }
         if let gdeck_core::Event::Keys(keys) = &ev {
+            // G-keys: the player sees each press and release.
+            let held = crate::gkeys::held(keys);
+            let changed = held ^ slot.gkeys;
+            slot.gkeys = held;
+            for i in (0..crate::gkeys::COUNT).filter(|i| changed & 1 << i != 0) {
+                crate::gkeys::key_changed(i, held & 1 << i != 0);
+            }
             if let Some(claim) = slot.claim.as_mut() {
                 let ids = claim.led_ids.clone();
                 if let Some(anim) = claim.anim.as_mut() {
@@ -299,6 +421,52 @@ fn handle_device_events(slot: &mut Slot, views: &mut [DeviceView], events: &asyn
             }
         }
     }
+    false
+}
+
+/// A receiver device is back: show it again and restore its lighting.
+fn reconnect(s: &mut Slot, views: &mut [DeviceView], events: &async_channel::Sender<Event>) {
+    // Root ping: cheap, and tells whether the device really answers yet.
+    if s.dev.request(0, 1, &[0, 0, 0x5A]).is_err() {
+        s.reconnect_tries += 1;
+        s.reconnect_at = (s.reconnect_tries < 3).then(|| Instant::now() + Duration::from_secs(2));
+        return;
+    }
+    s.offline = false;
+    s.reconnect_at = None;
+    let mut v = view(&mut s.dev);
+    v.led_ids = s.led_ids.clone();
+    v.effects = effect_kinds(&s.dev, &s.zones, &s.led_ids);
+    if let Some(slot_view) = views.iter_mut().find(|o| o.node == v.node) {
+        // Keep the name and kind the list already shows.
+        v.name = std::mem::take(&mut slot_view.name);
+        *slot_view = v;
+    }
+    let node = s.dev.hidraw.node.clone();
+    if let Some(old) = s.claim.take() {
+        if let Some(effect) = old.effect {
+            if let Err(e) = apply_light(s, &effect) {
+                debug(&s.dev, &format!("restoring lighting failed: {e}"));
+            } else if effect.uses_per_key() && !matches!(effect, Effect::Animation { .. }) && !old.per_key.is_empty() {
+                // Painted keys (Freestyle) go back on top.
+                let _ = apply_per_key(s, old.per_key);
+            }
+        }
+    }
+    let _ = events.send_blocking(Event::Devices(views.to_vec()));
+    send_control(std::slice::from_ref(s), &node, events);
+}
+
+/// Show a device as offline until the retry finds it again.
+fn mark_offline(views: &mut [DeviceView], node: &std::path::Path, error: String) {
+    if let Some(v) = views.iter_mut().find(|v| v.node == node) {
+        v.error = Some(error);
+        v.battery = None;
+        v.settings.clear();
+        v.has_lighting = false;
+        v.led_ids.clear();
+        v.effects.clear();
+    }
 }
 
 /// Logitech hidraw nodes currently present (cheap: reads sysfs only).
@@ -308,14 +476,37 @@ fn hidraw_nodes() -> Vec<PathBuf> {
 
 /// Re-read every battery and report the ones that changed. A device that doesn't
 /// answer (asleep) keeps its last known value.
-fn poll_batteries(slots: &mut [Slot], views: &mut [DeviceView], events: &async_channel::Sender<Event>) {
-    for s in slots.iter_mut() {
-        let Some(Ok(b)) = settings::battery(&mut s.dev).map(|r| r.map(battery_view)) else { continue };
-        let Some(v) = views.iter_mut().find(|v| v.node == s.dev.hidraw.node) else { continue };
+/// Read every battery. A headset that no longer answers was switched off: it
+/// moves to the offline list, and comes back when the retry finds it again.
+fn poll_batteries(slots: &mut Vec<Slot>, views: &mut [DeviceView], events: &async_channel::Sender<Event>) {
+    let mut gone = false;
+    slots.retain_mut(|s| {
+        if s.offline {
+            return true;
+        }
+        let b = match settings::battery(&mut s.dev) {
+            None => return true,
+            Some(Ok(b)) => battery_view(b),
+            // Only the headset: a receiver mouse or keyboard that dozes off
+            // misses reads too, and must keep its lighting for when it wakes.
+            Some(Err(e @ (gdeck_core::Error::Timeout | gdeck_core::Error::Receiver { .. })))
+                if s.dev.protocol() == Protocol::Centurion =>
+            {
+                mark_offline(views, &s.dev.hidraw.node, e.to_string());
+                gone = true;
+                return false;
+            }
+            Some(Err(_)) => return true,
+        };
+        let Some(v) = views.iter_mut().find(|v| v.node == s.dev.hidraw.node) else { return true };
         if v.battery.as_ref().and_then(|r| r.as_ref().ok()) != Some(&b) {
             v.battery = Some(Ok(b.clone()));
             let _ = events.send_blocking(Event::Battery { node: v.node.clone(), battery: b });
         }
+        true
+    });
+    if gone {
+        let _ = events.send_blocking(Event::Devices(views.to_vec()));
     }
 }
 
@@ -333,50 +524,113 @@ fn battery_view(b: settings::Battery) -> BatteryView {
 
 fn refresh(slots: &mut Vec<Slot>, views: &mut Vec<DeviceView>) {
     // Hand lighting back before reopening, so nothing stays claimed by a stale handle.
-    for s in slots.iter_mut() {
+    for s in slots.iter_mut().filter(|s| !s.offline) {
         let _ = release_light(s);
     }
     slots.clear();
     views.clear();
     for p in discover() {
         match p.result {
-            Ok(mut dev) => {
-                let mut v = view(&mut dev);
-                let has_rgb = dev.feature(0x8071).is_some();
-                let zones = if has_rgb { lighting::zones(&mut dev).unwrap_or_default() } else { vec![] };
-                let led_ids = if has_rgb && dev.feature(0x8081).is_some() {
-                    lighting::per_key_ids(&mut dev).unwrap_or_default()
-                } else {
-                    vec![]
-                };
-                let timers = if has_rgb { lighting::power_timers(&mut dev).unwrap_or((0, 0)) } else { (0, 0) };
-                v.led_ids = led_ids.clone();
-                v.effects = effect_kinds(&dev, &zones, &led_ids);
+            Ok(dev) => {
+                let (v, slot) = setup(dev);
                 views.push(v);
-                slots.push(Slot { dev, zones, led_ids, timers, per_key_dirty_until: None, claim: None });
+                slots.push(slot);
             }
-            Err(e) => views.push(DeviceView {
-                node: p.hidraw.node.clone(),
-                name: p.hidraw.name.trim_start_matches("Logitech ").split(" - ").next().unwrap_or_default().to_string(),
-                // The USB descriptor is readable even while the device sleeps.
-                kind: if p.hidraw.has_report(gdeck_core::centurion::REPORT_ADDRESSED)
-                    || p.hidraw.has_report(gdeck_core::centurion::REPORT_PLAIN)
-                {
-                    Kind::Headset
-                } else {
-                    Kind::Other
-                },
-                error: Some(e.to_string()),
-                battery: None,
-                settings: vec![],
-                has_lighting: false,
-                link: gdeck_core::Link::Other,
-                led_ids: vec![],
-                effects: vec![],
-            }),
+            Err(e) => views.push(offline_view(&p.hidraw, &e)),
         }
     }
     keep_order(views);
+}
+
+/// Read what the window needs to show a device that just answered.
+fn setup(mut dev: Device) -> (DeviceView, Slot) {
+    let mut v = view(&mut dev);
+    let has_rgb = dev.feature(0x8071).is_some();
+    let zones = if has_rgb { lighting::zones(&mut dev).unwrap_or_default() } else { vec![] };
+    let led_ids = if has_rgb && dev.feature(0x8081).is_some() {
+        lighting::per_key_ids(&mut dev).unwrap_or_default()
+    } else {
+        vec![]
+    };
+    let timers = if has_rgb { lighting::power_timers(&mut dev).unwrap_or((0, 0)) } else { (0, 0) };
+    v.led_ids = led_ids.clone();
+    v.effects = effect_kinds(&dev, &zones, &led_ids);
+    (v, Slot { dev, zones, led_ids, timers, per_key_dirty_until: None, claim: None, offline: false, reconnect_at: None, reconnect_tries: 0, gkeys: 0 })
+}
+
+/// A device whose node exists but which did not answer: asleep or powered off.
+fn offline_view(info: &gdeck_core::hidraw::HidrawInfo, e: &gdeck_core::Error) -> DeviceView {
+    DeviceView {
+        node: info.node.clone(),
+        name: info.name.trim_start_matches("Logitech ").split(" - ").next().unwrap_or_default().to_string(),
+        // The USB descriptor is readable even while the device sleeps.
+        kind: if info.has_report(gdeck_core::centurion::REPORT_ADDRESSED)
+            || info.has_report(gdeck_core::centurion::REPORT_PLAIN)
+        {
+            Kind::Headset
+        } else {
+            Kind::Other
+        },
+        error: Some(e.to_string()),
+        battery: None,
+        settings: vec![],
+        has_lighting: false,
+        link: gdeck_core::Link::Other,
+        led_ids: vec![],
+        effects: vec![],
+    }
+}
+
+/// Probe the offline devices again on a thread of their own: a device that
+/// does not answer takes a few seconds to time out, which must not stall the
+/// lighting animations. Devices that answer come back fully set up.
+fn spawn_retry(views: &[DeviceView], slots: &[Slot]) -> Option<mpsc::Receiver<(DeviceView, Slot)>> {
+    // Devices still held in a slot come back through their receiver's message.
+    let offline: Vec<PathBuf> = views
+        .iter()
+        .filter(|v| v.error.is_some() && !slots.iter().any(|s| s.dev.hidraw.node == v.node))
+        .map(|v| v.node.clone())
+        .collect();
+    if offline.is_empty() {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for info in gdeck_core::hidraw::enumerate(Some(gdeck_core::hidraw::LOGITECH_VID)) {
+            if !offline.contains(&info.node) {
+                continue;
+            }
+            if let Some(Ok(dev)) = gdeck_core::probe(info).map(|p| p.result) {
+                if tx.send(setup(dev)).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    Some(rx)
+}
+
+/// Put a device that woke up in place of its offline entry, leaving every
+/// other device and its lighting alone. False when there is nothing to add.
+fn adopt(slots: &mut Vec<Slot>, views: &mut Vec<DeviceView>, v: DeviceView, slot: Slot) -> bool {
+    let Some(i) = views.iter().position(|o| o.node == v.node && o.error.is_some()) else { return false };
+    if slots.iter().any(|s| s.dev.hidraw.node == v.node) {
+        return false;
+    }
+    // The same device may already be here over its USB cable.
+    let unit = slot.dev.identity.as_ref().map(|id| id.unit_id);
+    let duplicate = slots.iter().any(|s| {
+        s.dev.identity.as_ref().map(|id| id.unit_id) == unit && unit.is_some()
+            || slot.dev.is_same_product(s.dev.hidraw.product_id)
+            || s.dev.is_same_product(slot.dev.hidraw.product_id)
+    });
+    if duplicate {
+        return false;
+    }
+    views[i] = v;
+    slots.push(slot);
+    keep_order(views);
+    true
 }
 
 /// Keep the device list in the order devices were first seen. Plugging a

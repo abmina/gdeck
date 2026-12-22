@@ -598,3 +598,42 @@ fn build(
     group.add(&apply);
     (group, panel)
 }
+
+// ---------------------------------------------------------------------------
+// For the tray menu: the same choices as the tabs, without a page on screen.
+// ---------------------------------------------------------------------------
+
+/// True while gdeck controls `node`'s lighting (Onboard mode off).
+pub fn is_host(node: &std::path::Path) -> bool {
+    HOST.with(|h| h.borrow().contains(node))
+}
+
+/// The effect or animation gdeck shows (or last showed) on `node`.
+pub fn current(node: &std::path::Path) -> Option<EffectKind> {
+    let anim = LAST_ANIM.with(|l| l.borrow().get(node).copied())?;
+    CHOSEN.with(|c| c.borrow().get(&(node.to_path_buf(), anim)).map(|e| e.0))
+}
+
+/// Show `kind` on `node` with its last-used settings, and remember it as the
+/// choice of its tab (Presets or Animations).
+pub fn choose(cmd: &mpsc::Sender<Cmd>, node: &std::path::Path, kind: EffectKind) {
+    let anim = kind.is_animation();
+    let key = (node.to_path_buf(), anim);
+    let params = CHOSEN.with(|c| {
+        let mut c = c.borrow_mut();
+        let entry = c.entry(key).or_insert_with(|| (kind, HashMap::new()));
+        entry.0 = kind;
+        *entry.1.entry(kind as u8).or_insert_with(|| Params::default_for(kind))
+    });
+    LAST_ANIM.with(|l| l.borrow_mut().insert(node.to_path_buf(), anim));
+    let _ = cmd.send(Cmd::Light { node: node.to_path_buf(), effect: params.effect(kind) });
+}
+
+/// Onboard mode on: hand lighting back. Off: show what gdeck showed last.
+pub fn set_onboard(cmd: &mpsc::Sender<Cmd>, node: &std::path::Path, on: bool) {
+    if on {
+        let _ = cmd.send(Cmd::ReleaseLight { node: node.to_path_buf() });
+    } else {
+        choose(cmd, node, current(node).unwrap_or(EffectKind::Static));
+    }
+}

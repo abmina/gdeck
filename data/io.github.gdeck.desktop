@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=gdeck
+GenericName=Gaming Device Control
+Comment=Lighting and settings for Logitech G keyboards, mice and headsets
+Exec=@EXEC@
+Icon=io.github.gdeck
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=keyboard;mouse;headset;rgb;lighting;
+StartupWMClass=gdeck-app
